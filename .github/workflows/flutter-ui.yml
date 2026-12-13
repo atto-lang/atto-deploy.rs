@@ -1,0 +1,23 @@
+name: Flutter advisory console
+on:
+  push:
+    paths: ['ui/**', '.github/workflows/flutter-ui.yml']
+  pull_request:
+    paths: ['ui/**', '.github/workflows/flutter-ui.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - working-directory: ui
+        run: flutter pub get
+      - working-directory: ui
+        run: flutter analyze
+      - working-directory: ui
+        run: flutter test
