@@ -22,7 +22,7 @@ try{
  }
  const lock={version:1,donors};
  const good=verify_donors(root,lock);
- assert.equal(good.length,9);
+ assert.equal(good.length,10);
  assert.deepEqual(verify_donors(root,{version:1,donors:[...donors].reverse()}),good);
  for(const bad of [{...lock,version:2},{...lock,donors:donors.slice(1)},{...lock,donors:[donors[0],donors[0],donors[2]]},{...lock,donors:[{...donors[0],commit:'0'.repeat(40)},...donors.slice(1)]},{...lock,donors:[{...donors[0],files:donors[0].files.slice(1)},...donors.slice(1)]},{...lock,donors:[{...donors[0],files:[donors[0].files[0],donors[0].files[0]]},...donors.slice(1)]},{...lock,donors:[{...donors[0],files:[{...donors[0].files[0],path:'../outside'},donors[0].files[1]]},...donors.slice(1)]},{...lock,donors:[{...donors[0],files:[{...donors[0].files[0],blob:'0'.repeat(40)},donors[0].files[1]]},...donors.slice(1)]}])assert.throws(()=>verify_donors(root,bad));
  const path=join(root,'atto-arch',donors[0].files[0].path),bytes=readFileSync(path);
