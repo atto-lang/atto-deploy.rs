@@ -17,7 +17,7 @@
     },
     {
       "repository": "atto-lang/atto-fleet",
-      "commit": "d266bb1c752b7aa215af312fda3f6756a37a27a0",
+      "commit": "a86918e3b399804f73b01d4fc77fdb0df6485502",
       "files": [
         {
           "path": "src/application-explain.mjs",
@@ -42,6 +42,10 @@
         {
           "path": "src/sequence.mjs",
           "blob": "36f6c18ab64b8dfa34fe274e64ea46370925a814"
+        },
+        {
+          "path": "src/topology-plan.mjs",
+          "blob": "c3da6e246cde4a06f876275aed3bc5870c6d3ce5"
         }
       ]
     },
