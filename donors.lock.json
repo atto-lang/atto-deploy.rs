@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "donors": [
+    {
+      "repository": "atto-lang/atto-arch",
+      "commit": "c92aaf8e7cd926fc04ca91e6dd94cb86ab623883",
+      "files": [
+        {
+          "path": "src/architecture.mjs",
+          "blob": "9b4950194455a6fdcbe446c910b8caffb425973b"
+        },
+        {
+          "path": "src/ir.mjs",
+          "blob": "59cac6b26d27e05a7fc192a659e3c2ba79cef4f9"
+        }
+      ]
+    },
+    {
+      "repository": "atto-lang/atto-fleet",
+      "commit": "ffc26b79ac527b9abcd6b2caaac251a9e3116bcc",
+      "files": [
+        {
+          "path": "src/application-explain.mjs",
+          "blob": "07a489a5da008bed0a3787a0c8b1683c13f60938"
+        },
+        {
+          "path": "src/application-plan.mjs",
+          "blob": "83fbf0cab3987edbb8c0bd9e0e0231065c07e91d"
+        },
+        {
+          "path": "src/cohort-plan.mjs",
+          "blob": "dc66c0c0284a8a4040390dcee79d384a64555330"
+        },
+        {
+          "path": "src/plan-rollout.mjs",
+          "blob": "b5ca81300e3c51bd1824b13b93759aec53215564"
+        },
+        {
+          "path": "src/rollout.mjs",
+          "blob": "e8e2dcfc037431b9719949d3c3a3597a22dd298a"
+        },
+        {
+          "path": "src/sequence.mjs",
+          "blob": "36f6c18ab64b8dfa34fe274e64ea46370925a814"
+        },
+        {
+          "path": "src/topology-plan.mjs",
+          "blob": "cff9607879d0c17488290138bbf63078fec69495"
+        }
+      ]
+    },
+    {
+      "repository": "atto-lang/atto-protocol-registry",
+      "commit": "e93c134a99ced3419e17af9be88602676abd0890",
+      "files": [
+        {
+          "path": "src/compatibility.mjs",
+          "blob": "51b811be655aadbdaaa053a79e36d2a2b7e992ea"
+        }
+      ]
+    }
+  ]
+}
