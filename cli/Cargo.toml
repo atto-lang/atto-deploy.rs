@@ -1,0 +1,12 @@
+[package]
+name = "atto-deploy"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "atto-deploy"
+path = "main.rs"
+
+[dependencies]
+atto-deploy-core = { path = ".." }
