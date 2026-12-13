@@ -5,7 +5,7 @@ import {join,resolve} from 'node:path';
 
 export const REQUIRED=Object.freeze({
  'atto-lang/atto-arch':Object.freeze(['src/architecture.mjs','src/ir.mjs']),
- 'atto-lang/atto-fleet':Object.freeze(['src/application-explain.mjs','src/application-plan.mjs','src/cohort-plan.mjs','src/plan-rollout.mjs','src/rollout.mjs','src/sequence.mjs']),
+ 'atto-lang/atto-fleet':Object.freeze(['src/application-explain.mjs','src/application-plan.mjs','src/cohort-plan.mjs','src/plan-rollout.mjs','src/rollout.mjs','src/sequence.mjs','src/topology-plan.mjs']),
  'atto-lang/atto-protocol-registry':Object.freeze(['src/compatibility.mjs'])
 });
 const sha=x=>typeof x==='string'&&/^[a-f0-9]{40}$(?![\s\S])/.test(x);
