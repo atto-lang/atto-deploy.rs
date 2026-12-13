@@ -14,3 +14,5 @@ jobs:
       - run: node test/global-preview-core.test.mjs
       - run: node test/donor-lock.test.mjs
       - run: node test/topology-preview-core.test.mjs
+      - run: node test/explain-request.test.mjs
+      - run: node test/explain-cli.smoke.mjs
