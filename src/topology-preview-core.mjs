@@ -11,7 +11,8 @@ export function prepare_topology_preview(before,after,workspace,inventory,deps,b
  const old_edges=edges(old.graph),new_edges=edges(next.graph),all_edges=[...new Set([...old_edges,...new_edges])].sort(cmp);
  if(!all_ids.length||all_ids.length>12||all_edges.length>12)fail("unsupported topology size");
  const seam_ids=new Map(all_edges.map((k,i)=>[k,"Seam."+String(i).padStart(2,"0")]));
- record(inventory,["components","seams","start","goal","continuity"]);
+ const has_capacity=inventory!==null&&typeof inventory==="object"&&Object.hasOwn(inventory,"capacity");
+ record(inventory,["components","seams","start","goal","continuity",...(has_capacity?["capacity"]:[])]);
  dense(inventory.components,12);dense(inventory.seams,12);
  if(inventory.components.length!==all_ids.length||inventory.seams.length!==all_edges.length)fail("incomplete union inventory");
  const catalogs=new Map();let width=all_edges.length;
@@ -55,7 +56,16 @@ export function prepare_topology_preview(before,after,workspace,inventory,deps,b
  }
  continuity.sort((a,b)=>cmp(JSON.stringify(a),JSON.stringify(b)));
  const input={components:all_ids.map(id=>({id,artifacts:catalogs.get(id)})),seams:all_edges.map(k=>matrices.get(k)),start:stage(inventory.start,old_ids,old_edges),goal:stage(inventory.goal,new_ids,new_edges)};
- const plan=classify(old.graph,next.graph,workspace),result=search(input,budget,continuity);
+ let capacity=null;
+ if(has_capacity){
+  const c=inventory.capacity;record(c,["limit","artifacts","seams"]);
+  dense(c.artifacts,12);dense(c.seams,12);
+  const artifacts=c.artifacts.map(a=>{record(a,["component","artifact","cost"]);return {component:a.component,artifact:a.artifact,cost:a.cost}}).sort((a,b)=>cmp(a.component,b.component)||cmp(a.artifact,b.artifact));
+  const seam_costs=c.seams.map(e=>{record(e,["from","to","cost"]);const id=seam_ids.get(key(e.from,e.to));if(!id)fail("unknown capacity seam");return {id,cost:e.cost}}).sort((a,b)=>cmp(a.id,b.id));
+  capacity={limit:c.limit,artifacts,seams:seam_costs};
+ }
+ const plan=classify(old.graph,next.graph,workspace),result=search(input,budget,continuity,capacity);
+ if(has_capacity&&result.evidence!=="MONOTONE_TOPOLOGY_CAPACITY_ABSTRACT_ONLY")fail("capacity was not evaluated");
  if(plan.deployment_authorized!==false||result.deployment_authorized!==false||!["FOUND","NO_ROUTE","INCOMPATIBLE_ENDPOINT","BUDGET_EXHAUSTED"].includes(result.status))fail("invalid advisory result");
- return {plan,previous_fingerprint:fingerprint(old),desired_fingerprint:fingerprint(next),seam_mapping:all_edges.map(k=>{const [from,to]=JSON.parse(k);return {id:seam_ids.get(k),from,to}}),continuity,rollout:result,deployment_authorized:false,requires_authenticated_live_inventory:true,evidence:"TOPOLOGY_HOST_REFERENCE_ONLY"};
+ return {plan,previous_fingerprint:fingerprint(old),desired_fingerprint:fingerprint(next),seam_mapping:all_edges.map(k=>{const [from,to]=JSON.parse(k);return {id:seam_ids.get(k),from,to}}),continuity,...(has_capacity?{capacity}:{}),rollout:result,deployment_authorized:false,requires_authenticated_live_inventory:true,evidence:"TOPOLOGY_HOST_REFERENCE_ONLY"};
 }

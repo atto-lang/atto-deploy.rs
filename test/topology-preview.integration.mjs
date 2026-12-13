@@ -29,4 +29,17 @@ assert.equal(preview_topology_rollout(before,after,workspace,compatible,1).rollo
 assert.throws(()=>run({...inventory,seams:inventory.seams.slice(1)}));
 assert.throws(()=>run({...inventory,goal:start}));
 assert.throws(()=>run({...inventory,continuity:[[{from:'A',to:'Unknown'}]]}));
-console.log('Topology preview actual donor checks: 12');
+const capacity={limit:3,artifacts:components.flatMap(c=>c.artifacts.map(artifact=>({component:c.id,artifact,cost:1}))),seams:inventory.seams.map(s=>({from:s.from,to:s.to,cost:1}))};
+assert.equal(run({...compatible,capacity}).rollout.status,'NO_ROUTE');
+assert.equal(run({...compatible,capacity,continuity:[]}).rollout.status,'FOUND');
+const capped=run({...compatible,capacity:{...capacity,limit:5}});
+assert.equal(capped.rollout.status,'FOUND');
+assert.equal(capped.rollout.evidence,'MONOTONE_TOPOLOGY_CAPACITY_ABSTRACT_ONLY');
+assert.equal(capped.capacity.limit,5);
+assert.equal(capped.deployment_authorized,false);
+assert.ok(capped.rollout.stages.every(s=>s.active_seams.length+s.cohorts.reduce((n,c)=>n+c.artifacts.length,0)<=5));
+assert.throws(()=>run({...compatible,capacity:{...capacity,seams:capacity.seams.slice(1)}}));
+assert.throws(()=>run({...compatible,capacity:{...capacity,artifacts:capacity.artifacts.slice(1)}}));
+assert.throws(()=>run({...compatible,capacity:null}));
+assert.throws(()=>run({...compatible,capacity:{...capacity,seams:[{from:'B',to:'C',cost:1},capacity.seams[1]]}}));
+console.log('Topology preview actual donor checks: 23');
