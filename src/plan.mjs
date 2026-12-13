@@ -19,6 +19,14 @@ export function classify_plan(previous,desired,workspace) {
  for(const [id,c] of next){const p=old.get(id);if(graph_changed||!p||p.implementation!==c.implementation||p.contract!==c.contract||p.state!==c.state)impacted.add(id);}
  const queue=[...impacted];
  for(let i=0;i<queue.length;i++)for(const consumer of consumers.get(queue[i]))if(!impacted.has(consumer)){impacted.add(consumer);queue.push(consumer);}
+ // Review both ends of an affected communication seam, without forcing a rebuild.
+ const contract_changes=new Set([...old.keys(),...next.keys()].filter(id=>!old.has(id)||!next.has(id)||old.get(id).contract!==next.get(id).contract));
+ const communication=x=>new Map(x.edges.filter(e=>e.kind==="communication").map(e=>[JSON.stringify([e.from,e.to]),e]));
+ const before=communication(previous),after=communication(desired),protocol_peers=new Set(),topology_peers=new Set();
+ for(const [key,e] of [...before,...after]){
+  if(contract_changes.has(e.from)||contract_changes.has(e.to)){protocol_peers.add(e.from);protocol_peers.add(e.to)}
+  if(!before.has(key)||!after.has(key)){topology_peers.add(e.from);topology_peers.add(e.to)}
+ }
  const actions=[];
  for(const [id,c] of next){
   const p=old.get(id),reasons=[];
@@ -29,8 +37,10 @@ export function classify_plan(previous,desired,workspace) {
   if(rebuild.has(id))reasons.push("workspace_impact");
   if(graph_changed)reasons.push("graph_changed");
   if(impacted.has(id)&&!graph_changed&&!rebuild.has(id)&&!reasons.some(x=>["implementation","contract","state"].includes(x)))reasons.push("transitive_build_impact");
+  if(protocol_peers.has(id)&&!contract_changes.has(id))reasons.push("communication_contract_impact");
+  if(topology_peers.has(id))reasons.push("communication_topology_impact");
   const build=impacted.has(id);
-  actions.push({id,build,verify:reasons.length>0,review_migration:!!p&&p.state!==c.state,review_protocol:!!p&&p.contract!==c.contract,reconcile_placement:!p||p.placement!==c.placement,reasons});
+  actions.push({id,build,verify:reasons.length>0,review_migration:!!p&&p.state!==c.state,review_protocol:contract_changes.has(id)||protocol_peers.has(id)||topology_peers.has(id),reconcile_placement:!p||p.placement!==c.placement,reasons});
  }
  const removed=[...old.keys()].filter(id=>!next.has(id));
  return {actions:actions.sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0),retirement_candidates:removed.sort(),deployment_authorized:false,requires_verified_artifact_inventory:true,workspace_graph_evidence:workspace.graph_evidence==="DECLARED_ONLY"?"DECLARED_ONLY":"UNVERIFIED"};
