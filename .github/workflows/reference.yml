@@ -9,10 +9,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - run: node test/plan.test.mjs
-      - run: node test/route-preview-core.test.mjs
-      - run: node test/global-preview-core.test.mjs
-      - run: node test/donor-lock.test.mjs
-      - run: node test/topology-preview-core.test.mjs
-      - run: node test/explain-request.test.mjs
-      - run: node test/explain-cli.smoke.mjs
+      - run: node tests/plan.test.mjs
+      - run: node tests/route-preview-core.test.mjs
+      - run: node tests/global-preview-core.test.mjs
+      - run: node tests/donor-lock.test.mjs
+      - run: node tests/topology-preview-core.test.mjs
+      - run: node tests/explain-request.test.mjs
+      - run: node tests/explain-cli.smoke.mjs
+      - run: cargo test --workspace

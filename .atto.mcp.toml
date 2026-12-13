@@ -1,0 +1,6 @@
+# Draft interface inventory, not an executable MCP registration.
+schema_version = "1"
+status = "unimplemented"
+
+[mcp]
+name = "atto-deploy"
