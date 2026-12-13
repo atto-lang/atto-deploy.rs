@@ -6,7 +6,7 @@ publish = false
 
 [[bin]]
 name = "atto-deploy"
-path = "main.rs"
+path = "src/main.rs"
 
 [dependencies]
 atto-deploy-core = { path = ".." }
