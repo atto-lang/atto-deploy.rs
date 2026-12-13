@@ -10,3 +10,4 @@ jobs:
         with:
           persist-credentials: false
       - run: node test/plan.test.mjs
+      - run: node test/route-preview-core.test.mjs
