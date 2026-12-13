@@ -8,6 +8,17 @@ export function classify_plan(previous,desired,workspace) {
  for(const n of retire)if(!old.has(n)||next.has(n))throw Error("invalid retirement id");
  const canonical_edges=x=>JSON.stringify(x.edges.map(e=>JSON.stringify([e.from,e.to,e.kind])).sort());
  const graph_changed=canonical_edges(previous)!==canonical_edges(desired)||old.size!==next.size||[...old.keys()].some(n=>!next.has(n));
+ // Reconcile independent semantic seeds with the existing workspace planner's conservative output.
+ // Build edges point from consumer to dependency. Propagate only build impacts, not placement.
+ const impacted=new Set(rebuild), consumers=new Map([...next.keys()].map(id=>[id,[]]));
+ for(const e of desired.edges){
+  if(!next.has(e.from)||!next.has(e.to)||!["build","communication","startup"].includes(e.kind))throw Error("invalid desired edge");
+  if(e.kind==="build")consumers.get(e.to).push(e.from);
+ }
+ for(const e of previous.edges)if(!old.has(e.from)||!old.has(e.to)||!["build","communication","startup"].includes(e.kind))throw Error("invalid previous edge");
+ for(const [id,c] of next){const p=old.get(id);if(graph_changed||!p||p.implementation!==c.implementation||p.contract!==c.contract||p.state!==c.state)impacted.add(id);}
+ const queue=[...impacted];
+ for(let i=0;i<queue.length;i++)for(const consumer of consumers.get(queue[i]))if(!impacted.has(consumer)){impacted.add(consumer);queue.push(consumer);}
  const actions=[];
  for(const [id,c] of next){
   const p=old.get(id),reasons=[];
@@ -17,7 +28,8 @@ export function classify_plan(previous,desired,workspace) {
   if(!p||p.placement!==c.placement)reasons.push("placement");
   if(rebuild.has(id))reasons.push("workspace_impact");
   if(graph_changed)reasons.push("graph_changed");
-  const build=graph_changed||rebuild.has(id)||reasons.some(x=>["implementation","contract","state"].includes(x));
+  if(impacted.has(id)&&!graph_changed&&!rebuild.has(id)&&!reasons.some(x=>["implementation","contract","state"].includes(x)))reasons.push("transitive_build_impact");
+  const build=impacted.has(id);
   actions.push({id,build,verify:reasons.length>0,review_migration:!!p&&p.state!==c.state,review_protocol:!!p&&p.contract!==c.contract,reconcile_placement:!p||p.placement!==c.placement,reasons});
  }
  const removed=[...old.keys()].filter(id=>!next.has(id));
