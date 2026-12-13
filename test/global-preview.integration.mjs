@@ -1,0 +1,18 @@
+import assert from 'node:assert/strict';
+import {preview_application_rollout} from '../src/global-preview.mjs';
+const h=i=>i.toString(16).padStart(64,'0');
+const component=(id,i)=>({id,implementation:h(i),contract:h(i),state:h(i),placement:h(i)});
+const a={version:1,architecture_id:'Shop',graph:{version:1,complete:true,components:[component('A',1),component('B',2),component('C',3)],edges:[{from:'A',to:'B',kind:'communication'},{from:'B',to:'C',kind:'communication'}]}};
+const schema=(type)=>({version:1,fields:[{name:'x',type,required:true}]});
+const v=(i,type)=>({artifact:h(i),request:schema(type),reply:schema(type),reader_policy:'reject'});
+const A=[v(1,'i64'),v(2,'bool')],B=[v(3,'i64'),v(4,'bool')],C=[v(5,'i64'),v(6,'bool')];
+const components=[{id:'A',artifacts:A.map(x=>x.artifact)},{id:'B',artifacts:B.map(x=>x.artifact)},{id:'C',artifacts:C.map(x=>x.artifact)}];
+const inventory={components,seams:[{from:'A',to:'B',clients:A,servers:B},{from:'B',to:'C',clients:B,servers:C}],start:components.map(c=>({id:c.id,artifacts:[c.artifacts[0]]})),goal:components.map(c=>({id:c.id,artifacts:[c.artifacts[1]]}))};
+const w={rebuild:[],retirement_candidates:[],graph_evidence:'DECLARED_ONLY'};
+const p=preview_application_rollout(a,a,w,inventory);
+assert.equal(p.rollout.status,'NO_ROUTE');assert.equal(p.deployment_authorized,false);
+const same=preview_application_rollout(a,a,w,{...inventory,goal:inventory.start});
+assert.equal(same.rollout.status,'FOUND');assert.equal(same.rollout.stages.length,1);
+assert.throws(()=>preview_application_rollout(a,a,w,{...inventory,seams:[inventory.seams[0]]}));
+assert.throws(()=>preview_application_rollout(a,a,w,{...inventory,seams:[inventory.seams[0],{...inventory.seams[1],clients:[v(3,'i64'),v(99,'bool')]}]}));
+console.log('Global preview donor integration checks: 6');
