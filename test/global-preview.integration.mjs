@@ -11,8 +11,10 @@ const inventory={components,seams:[{from:'A',to:'B',clients:A,servers:B},{from:'
 const w={rebuild:[],retirement_candidates:[],graph_evidence:'DECLARED_ONLY'};
 const p=preview_application_rollout(a,a,w,inventory);
 assert.equal(p.rollout.status,'NO_ROUTE');assert.equal(p.deployment_authorized,false);
+assert.equal(p.rollout.explanation.reason,'NO_SAFE_FIRST_MOVE');
+assert.ok(p.rollout.explanation.initial_moves.some(m=>m.reasons.some(r=>r.kind==='incompatible_pair')));
 const same=preview_application_rollout(a,a,w,{...inventory,goal:inventory.start});
 assert.equal(same.rollout.status,'FOUND');assert.equal(same.rollout.stages.length,1);
 assert.throws(()=>preview_application_rollout(a,a,w,{...inventory,seams:[inventory.seams[0]]}));
 assert.throws(()=>preview_application_rollout(a,a,w,{...inventory,seams:[inventory.seams[0],{...inventory.seams[1],clients:[v(3,'i64'),v(99,'bool')]}]}));
-console.log('Global preview donor integration checks: 6');
+console.log('Global preview donor integration checks: 8');
