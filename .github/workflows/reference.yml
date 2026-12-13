@@ -11,3 +11,4 @@ jobs:
           persist-credentials: false
       - run: node test/plan.test.mjs
       - run: node test/route-preview-core.test.mjs
+      - run: node test/global-preview-core.test.mjs
