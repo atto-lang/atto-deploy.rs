@@ -1,6 +1,6 @@
 # Deploy CLI reference
 
-`atto-deploy` changes the code of live actors in one running Atto process, through that process's control socket. Run `atto-deploy --help` for the full text.
+`atto-deploy` changes the code of live actors in running Atto processes, through each process's control socket. Run `atto-deploy --help` for the full text.
 
 | Command | Effect |
 |---|---|
@@ -14,9 +14,20 @@
 
 All take `--socket PATH` (or `ATTO_DEPLOY_SOCKET`) and `--timeout SECS`. Changes also take `--epoch N`, which refuses the change if someone else has changed the routing since epoch N.
 
-Exit status: 0 done; 1 refused by the process; 2 bad arguments or process unreachable, nothing changed; 3 no reply, so the change may have run. In case 3 use `receipt` with the operation ID printed on stderr.
+Exit status: 0 done; 1 refused by the process; 2 bad arguments or process unreachable, nothing changed; 3 no reply, so the change may have run. In case 3 use `receipt` with the operation ID printed on stderr. With several processes there is also 4: some have the change and some do not.
 
-Limits: one process at a time, LLVM backend only, Unix only, and no automatic canary. A promoted version survives a restart only if the process has a store; `inspect` shows `after_restart`, and `promote` prints a warning on stderr (exit status still 0) when a restart would run something else. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
+## Several processes
+
+Repeat `--socket` to change several processes on one machine:
+
+- **Check first.** Nothing changes unless every process answers and they agree on the current and the new version.
+- **One at a time.** The change stops at the first failure. Each process is listed as `done`, `already`, `refused`, `unknown`, `not changed` or `not tried`.
+- **Run it again to finish.** Processes that already have the change are skipped.
+- **`rollback` does not wait.** It goes to all processes at once, needs no agreement, and one that hangs or is gone does not hold up the others.
+
+`--epoch` and `receipt` take one process.
+
+Limits: processes on one machine, LLVM backend only, Unix only, and no automatic canary. A promoted version survives a restart only if the process has a store; `inspect` shows `after_restart`, and `promote` prints a warning on stderr (exit status still 0) when a restart would run something else. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
 
 Current [launcher](https://github.com/atto-lang/atto-cli) route: `atto deploy plan INPUT.json` or `atto deploy plan --live INPUT.json`. The former delegates advisory planning to the topology extension; the latter reads an exact target/candidate descriptor and requests current inventory via the read-only planning API. ATTO_TOPOLOGY_CLI selects the extension; live mode uses ATTO_CONTROL_URL and ATTO_CONTROL_TOKEN. Neither is an apply operation. See [topology planner #38](https://github.com/atto-lang/atto-deploy-stack.rs/pull/38).
 

@@ -1,9 +1,9 @@
-//! `atto-deploy`: change the code of live actors in one running Atto process.
+//! `atto-deploy`: change the code of live actors in running Atto processes.
 
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-atto-deploy: change the code of live actors in one running Atto process
+atto-deploy: change the code of live actors in running Atto processes
 
 Usage:
   atto-deploy inspect  --socket PATH
@@ -24,7 +24,8 @@ Usage:
   receipt   show what an earlier operation did
 
 Options:
-  --socket PATH    control socket of the process (default: $ATTO_DEPLOY_SOCKET)
+  --socket PATH    control socket of the process (default: $ATTO_DEPLOY_SOCKET).
+                   Repeat it to change several processes on this machine
   --sha256 HEX     expected digest of FILE. Take it from your build record, not
                    from FILE itself
   --epoch N        refuse the change unless the cohort is at routing epoch N
@@ -38,6 +39,14 @@ Exit status:
   1  the process refused; the reason is on the first line
   2  bad arguments, or the process could not be reached; nothing changed
   3  no reply: the change may have run. Use `receipt` with the printed ID
+  4  several processes: some have the change and some do not
+
+Several processes:
+  Nothing changes unless all of them answer and run the same versions. They are
+  then changed one at a time, up to the first failure. Run the same command
+  again to finish: processes that already have the change are skipped.
+  `rollback` is different. It goes to all of them at once, and one that fails
+  does not hold up the others.
 
 Planning is separate: see `atto deploy plan` in the atto launcher.";
 
@@ -56,6 +65,7 @@ fn main() -> ExitCode {
 mod unix {
     use super::USAGE;
     use atto_deploy_core::control::{Change, Client, Error, OperationId, Reply};
+    use atto_deploy_core::fleet::{is_rollback, plan, Step, View};
     use std::collections::BTreeMap;
     use std::process::ExitCode;
     use std::time::Duration;
@@ -68,6 +78,8 @@ mod unix {
         NoAction(String),
         Refused(Reply),
         Unknown(String),
+        /// Several processes were asked; each result is already printed.
+        Several(u8),
     }
 
     impl From<Error> for Failure {
@@ -101,11 +113,6 @@ mod unix {
         match run(&args) {
             Ok(reply) => {
                 print(&reply);
-                if reply.get("kind") == Some("promote") {
-                    if let Some(warning) = restart_warning(&reply) {
-                        eprintln!("{warning}");
-                    }
-                }
                 ExitCode::SUCCESS
             }
             Err(Failure::Refused(reply)) => {
@@ -121,6 +128,7 @@ mod unix {
                 eprintln!("{m}");
                 ExitCode::from(3)
             }
+            Err(Failure::Several(code)) => ExitCode::from(code),
         }
     }
 
@@ -128,6 +136,11 @@ mod unix {
         println!("status\t{}", reply.status);
         for (key, value) in &reply.fields {
             println!("{key}\t{value}");
+        }
+        if reply.ok() && reply.get("kind") == Some("promote") {
+            if let Some(warning) = restart_warning(reply) {
+                eprintln!("{warning}");
+            }
         }
     }
 
@@ -157,7 +170,7 @@ mod unix {
         (bps <= 10_000).then_some(bps)
     }
 
-    struct Options(BTreeMap<String, String>);
+    struct Options(BTreeMap<String, String>, Vec<String>);
 
     impl Options {
         fn parse(verb: &str, args: &[String]) -> Result<Self, String> {
@@ -170,17 +183,23 @@ mod unix {
                 _ => return Err(format!("unknown command '{verb}'")),
             };
             let mut found = BTreeMap::new();
+            let mut sockets = Vec::new();
             let mut args = args.iter();
             while let Some(name) = args.next() {
                 if !["--socket", "--timeout"].contains(&name.as_str()) && !extra.contains(&name.as_str()) {
                     return Err(format!("'{verb}' does not take '{name}'"));
                 }
                 let value = args.next().ok_or_else(|| format!("{name} needs a value"))?;
-                if found.insert(name.clone(), value.clone()).is_some() {
+                if name == "--socket" {
+                    if sockets.contains(value) {
+                        return Err(format!("{value} is given twice"));
+                    }
+                    sockets.push(value.clone());
+                } else if found.insert(name.clone(), value.clone()).is_some() {
                     return Err(format!("{name} is given twice"));
                 }
             }
-            Ok(Self(found))
+            Ok(Self(found, sockets))
         }
 
         fn need(&self, name: &str) -> Result<&str, Failure> {
@@ -221,11 +240,27 @@ mod unix {
         if !(1..=3600).contains(&timeout) {
             return Err(Failure::NoAction("--timeout needs 1 to 3600 seconds".into()));
         }
-        let socket = match options.0.get("--socket") {
-            Some(path) => path.clone(),
-            None => std::env::var("ATTO_DEPLOY_SOCKET").map_err(|_| Failure::NoAction("--socket is required".into()))?,
+        let mut sockets = options.1.clone();
+        if sockets.is_empty() {
+            sockets.push(std::env::var("ATTO_DEPLOY_SOCKET").map_err(|_| Failure::NoAction("--socket is required".into()))?);
+        }
+        let clients: Vec<_> = sockets.iter().map(|s| (s.as_str(), Client::new(s, Duration::from_secs(timeout)))).collect();
+        if let [(_, client)] = &clients[..] {
+            return one(client, verb, &options, change.as_ref());
+        }
+        let Some(change) = change else {
+            if verb == "inspect" {
+                return inspect_all(&clients);
+            }
+            return Err(Failure::NoAction(format!("'{verb}' takes one --socket")));
         };
-        let client = Client::new(socket, Duration::from_secs(timeout));
+        if options.0.contains_key("--epoch") {
+            return Err(Failure::NoAction("--epoch belongs to one process, so it takes one --socket".into()));
+        }
+        several(&clients, options.need("--cohort")?, &change)
+    }
+
+    fn one(client: &Client, verb: &str, options: &Options, change: Option<&Change>) -> Result<Reply, Failure> {
         if verb == "inspect" {
             return accept(client.inspect()?);
         }
@@ -236,12 +271,16 @@ mod unix {
         };
         let epoch = match options.number("--epoch")? {
             Some(epoch) => epoch,
-            None => current_epoch(&client, cohort)?,
+            None => view(client, cohort)?.epoch,
         };
+        apply(client, cohort, epoch, change)
+    }
+
+    fn apply(client: &Client, cohort: &str, epoch: u64, change: &Change) -> Result<Reply, Failure> {
         let id = client.issue(cohort)?.map_err(Failure::Refused)?;
         // Printed before the change, so it is known even if this process dies.
         eprintln!("operation {id}");
-        match client.change(cohort, id, epoch, &change, RESENDS) {
+        match client.change(cohort, id, epoch, change, RESENDS) {
             Ok(reply) => accept(reply),
             Err(Error::NotSent(m)) => Err(Failure::NoAction(m)),
             Err(e) => Err(Failure::Unknown(format!(
@@ -250,11 +289,108 @@ mod unix {
         }
     }
 
-    fn current_epoch(client: &Client, cohort: &str) -> Result<u64, Failure> {
-        let inventory = accept(client.inspect()?)?;
-        let fields = inventory.cohort(cohort).ok_or_else(|| Failure::NoAction(format!("no cohort named '{cohort}'")))?;
-        let epoch = fields.iter().find(|(k, _)| k == "epoch").and_then(|(_, v)| v.parse().ok());
-        epoch.ok_or_else(|| Failure::NoAction("the process did not report a routing epoch".into()))
+    fn view(client: &Client, cohort: &str) -> Result<View, Failure> {
+        View::read(&accept(client.inspect()?)?, cohort).map_err(Failure::NoAction)
+    }
+
+    type Clients<'a> = [(&'a str, Client)];
+
+    fn inspect_all(clients: &Clients) -> Result<Reply, Failure> {
+        let mut missing = false;
+        for (socket, client) in clients {
+            println!("process\t{socket}");
+            match client.inspect() {
+                Ok(reply) => print(&reply),
+                Err(e) => {
+                    println!("outcome\tunreachable");
+                    eprintln!("{socket}: {e}");
+                    missing = true;
+                }
+            }
+        }
+        Err(Failure::Several(if missing { 2 } else { 0 }))
+    }
+
+    /// Prints one process's result. True if it now has the change.
+    fn report(socket: &str, result: &Result<Option<Reply>, Failure>) -> bool {
+        println!("process\t{socket}");
+        match result {
+            Ok(None) => println!("outcome\talready"),
+            Ok(Some(reply)) => {
+                println!("outcome\tdone");
+                print(reply);
+            }
+            Err(Failure::Refused(reply)) => {
+                println!("outcome\trefused");
+                print(reply);
+            }
+            Err(Failure::Unknown(m)) => {
+                println!("outcome\tunknown");
+                eprintln!("{socket}: {m} --socket {socket}");
+            }
+            Err(Failure::NoAction(m)) => {
+                println!("outcome\tnot changed");
+                eprintln!("{socket}: {m}");
+            }
+            Err(Failure::Several(_)) => unreachable!("one process gives one result"),
+        }
+        result.is_ok()
+    }
+
+    fn several(clients: &Clients, cohort: &str, change: &Change) -> Result<Reply, Failure> {
+        let results = if is_rollback(change) {
+            // At once, so that a process that hangs delays only itself.
+            std::thread::scope(|scope| {
+                let run = |client| {
+                    scope.spawn(move || {
+                        let seen = view(client, cohort)?;
+                        match plan(change, std::slice::from_ref(&seen)).map_err(Failure::NoAction)?[0] {
+                            Step::Already => Ok(None),
+                            Step::Run => apply(client, cohort, seen.epoch, change).map(Some),
+                        }
+                    })
+                };
+                let running: Vec<_> = clients.iter().map(|(_, client)| run(client)).collect();
+                running.into_iter().map(|r| r.join().expect("a rollback thread panicked")).collect::<Vec<_>>()
+            })
+        } else {
+            let mut views = Vec::new();
+            for (socket, client) in clients {
+                views.push(view(client, cohort).map_err(|e| match e {
+                    Failure::NoAction(m) => Failure::NoAction(format!("{socket}: {m}")),
+                    other => other,
+                })?);
+            }
+            let steps = plan(change, &views).map_err(Failure::NoAction)?;
+            let mut results = Vec::new();
+            for (((_, client), seen), step) in clients.iter().zip(&views).zip(steps) {
+                results.push(match step {
+                    Step::Already => Ok(None),
+                    Step::Run => apply(client, cohort, seen.epoch, change).map(Some),
+                });
+                if results.last().is_some_and(Result::is_err) {
+                    break;
+                }
+            }
+            results
+        };
+        let mut have = 0;
+        for ((socket, _), result) in clients.iter().zip(&results) {
+            have += usize::from(report(socket, result));
+        }
+        for (socket, _) in &clients[results.len()..] {
+            println!("process\t{socket}\noutcome\tnot tried");
+        }
+        eprintln!("{have} of {} processes have the change", clients.len());
+        let unknown = results.iter().any(|r| matches!(r, Err(Failure::Unknown(_))));
+        let refused = results.iter().any(|r| matches!(r, Err(Failure::Refused(_))));
+        Err(Failure::Several(match have {
+            n if n == clients.len() => 0,
+            _ if unknown => 3,
+            0 if refused => 1,
+            0 => 2,
+            _ => 4,
+        }))
     }
 
     #[cfg(test)]
