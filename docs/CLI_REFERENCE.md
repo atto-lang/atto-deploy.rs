@@ -42,7 +42,7 @@ The command shows progress on stderr and waits for the result: 0 promoted, 1 not
 
 ## Several processes
 
-Repeat `--socket` to change several processes on one machine:
+Repeat `--socket` to change several processes, on one machine or several:
 
 - **Check first.** Nothing changes unless every process answers and they agree on the current and the new version.
 - **One at a time.** The change stops at the first failure. Each process is listed as `done`, `already`, `refused`, `unknown`, `not changed` or `not tried`.
@@ -51,7 +51,24 @@ Repeat `--socket` to change several processes on one machine:
 
 `--epoch` and `receipt` take one process.
 
-Limits: processes on one machine, LLVM backend only, Unix only, and an automatic canary covers one process. A promoted version survives a restart only if the process has a store; `inspect` shows `after_restart`, and `promote` prints a warning on stderr (exit status still 0) when a restart would run something else. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
+## Other machines
+
+```sh
+atto-deploy stage --cohort pricing --image pricing.so --sha256 "$HEX" \
+  --socket web1:/run/pricing/deploy.sock --socket web2:/run/pricing/deploy.sock
+```
+
+`--socket HOST:/PATH` goes through `ssh`. The path must be absolute. Nothing is installed on the other machine, and nothing new listens on its network.
+
+- **Login.** HOST is anything your `ssh` accepts; put users, ports and keys in `~/.ssh/config`. Log in as the user that runs the process, because the process refuses anyone else. `ssh` may not ask for a password, so use a key. `ATTO_DEPLOY_SSH` names another program to run instead of `ssh`.
+- **Server.** It needs a POSIX shell with `head` and `mktemp`, and an `sshd` that allows forwarding to Unix sockets (OpenSSH does by default).
+- **Images.** `stage` copies the image to a private temporary directory there, and removes it when the command ends, even if the command is killed. The process checks the SHA-256 itself.
+- **`--source`** builds for the machine you run it on. If the other one reports a different system or processor, nothing is sent; build the version there and use `--image`.
+- **Lost connections.** The command logs in again and sends the same request under the same ID, so the change still runs at most once.
+- **`rollback`** does not wait for a machine that is gone before it changes the others.
+
+
+Limits: you list the processes yourself, LLVM backend only, Unix only, and an automatic canary covers one process. A promoted version survives a restart only if the process has a store; `inspect` shows `after_restart`, and `promote` prints a warning on stderr (exit status still 0) when a restart would run something else. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
 
 Current [launcher](https://github.com/atto-lang/atto-cli) route: `atto deploy plan INPUT.json` or `atto deploy plan --live INPUT.json`. The former delegates advisory planning to the topology extension; the latter reads an exact target/candidate descriptor and requests current inventory via the read-only planning API. ATTO_TOPOLOGY_CLI selects the extension; live mode uses ATTO_CONTROL_URL and ATTO_CONTROL_TOKEN. Neither is an apply operation. See [topology planner #38](https://github.com/atto-lang/atto-deploy-stack.rs/pull/38).
 
