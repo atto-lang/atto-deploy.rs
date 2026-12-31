@@ -1,6 +1,18 @@
 name: Provider receipt reference
 on:
   pull_request:
+    paths:
+      - 'providers/src/receipt.mjs'
+      - 'providers/test/receipt.test.mjs'
+      - 'providers/docs/receipt-v1.md'
+      - '.github/workflows/receipt-reference.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'providers/src/receipt.mjs'
+      - 'providers/test/receipt.test.mjs'
+      - 'providers/docs/receipt-v1.md'
+      - '.github/workflows/receipt-reference.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,4 +36,4 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED"
           git log -1 --format='SOURCE_HEAD_TREE %H %T'
-          node test/receipt.test.mjs
+          node providers/test/receipt.test.mjs
