@@ -14,6 +14,8 @@ pub struct View {
     pub bps: Option<u32>,
     pub stable: Option<String>,
     pub candidate: Option<Option<String>>,
+    /// An automatic canary owns the routing.
+    pub canary: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +34,7 @@ impl View {
             bps: get("candidate_bps").and_then(|v| v.parse().ok()),
             stable: image("stable"),
             candidate: image("candidate").map(|v| (v != "none").then_some(v)),
+            canary: matches!(get("canary"), Some("running" | "rolling-back")),
         })
     }
 }
@@ -44,8 +47,15 @@ pub fn is_rollback(change: &Change) -> bool {
 /// Decide for each process, or refuse the change for all of them.
 pub fn plan(change: &Change, views: &[View]) -> Result<Vec<Step>, String> {
     if is_rollback(change) {
-        let already = |v: &View| v.bps == Some(0);
+        let already = |v: &View| v.bps == Some(0) && !v.canary;
         return Ok(views.iter().map(|v| if already(v) { Step::Already } else { Step::Run }).collect());
+    }
+    if matches!(change, Change::Canary { .. } | Change::CancelCanary) {
+        // Each process would decide alone, and they could end up apart.
+        return Err("an automatic canary takes one process".into());
+    }
+    if views.iter().any(|v| v.canary) {
+        return Err("an automatic canary is running; wait for it, or stop it with rollback".into());
     }
     let mut known = Vec::new();
     for v in views {
@@ -101,6 +111,7 @@ pub fn plan(change: &Change, views: &[View]) -> Result<Vec<Step>, String> {
             }
             Ok(known.iter().map(|k| step(k.1.is_none())).collect())
         }
+        Change::Canary { .. } | Change::CancelCanary => unreachable!("refused above"),
     }
 }
 
@@ -111,12 +122,12 @@ mod tests {
 
     fn view(stable: &str, candidate: &str, bps: u32) -> View {
         let candidate = (!candidate.is_empty()).then(|| candidate.to_string());
-        View { epoch: 1, bps: Some(bps), stable: Some(stable.into()), candidate: Some(candidate) }
+        View { epoch: 1, bps: Some(bps), stable: Some(stable.into()), candidate: Some(candidate), canary: false }
     }
     fn stage(sha: &str) -> Change {
         Change::Stage { sha256: sha.into(), image: "/i".into() }
     }
-    const LOST: View = View { epoch: 1, bps: None, stable: None, candidate: None };
+    const LOST: View = View { epoch: 1, bps: None, stable: None, candidate: None, canary: false };
 
     #[test]
     fn a_half_finished_change_is_finished_by_running_it_again() {
@@ -152,6 +163,13 @@ mod tests {
     fn rollback_needs_no_agreement() {
         let views = [view("a", "b", 1000), view("x", "y", 10_000), view("a", "", 0), LOST];
         assert_eq!(plan(&Change::Traffic { bps: 0 }, &views).unwrap(), [Run, Run, Already, Run]);
+    }
+
+    #[test]
+    fn a_running_canary_yields_only_to_rollback() {
+        let views = [View { canary: true, ..view("a", "b", 0) }, view("a", "b", 0)];
+        assert!(plan(&Change::Abort, &views).is_err());
+        assert_eq!(plan(&Change::Traffic { bps: 0 }, &views).unwrap(), [Run, Already]);
     }
 
     #[test]
