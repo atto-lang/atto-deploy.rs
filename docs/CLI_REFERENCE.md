@@ -1,6 +1,22 @@
 # Deploy CLI reference
 
-The Rust scaffold accepts standalone `atto-deploy -h/--help` or `--version` as sole arguments; all other requests fail with exit 2, no action taken. Source: `cli/src/main.rs`, blob e96f9e3ada0f6acb350bb1215edbd2d666db5603.
+`atto-deploy` changes the code of live actors in one running Atto process, through that process's control socket. Run `atto-deploy --help` for the full text.
+
+| Command | Effect |
+|---|---|
+| `inspect` | Show each cohort: epoch, traffic share, members, current and staged image |
+| `stage --cohort C --image FILE --sha256 HEX` | Load a new version next to the current one, without traffic |
+| `traffic --cohort C --percent N` | Run the new version for N percent of the cohort's actors (0 to 100, up to two decimals) |
+| `rollback --cohort C` | Same as `traffic --percent 0` |
+| `promote --cohort C` | Make the new version current; needs 100 percent |
+| `abort --cohort C` | Drop the new version; needs 0 percent |
+| `receipt --cohort C --operation ID` | Show what an earlier operation did |
+
+All take `--socket PATH` (or `ATTO_DEPLOY_SOCKET`) and `--timeout SECS`. Changes also take `--epoch N`, which refuses the change if someone else has changed the routing since epoch N.
+
+Exit status: 0 done; 1 refused by the process; 2 bad arguments or process unreachable, nothing changed; 3 no reply, so the change may have run. In case 3 use `receipt` with the operation ID printed on stderr.
+
+Limits: one process at a time, LLVM backend only, Unix only, no automatic canary, and nothing survives a restart of the target process. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
 
 Current [launcher](https://github.com/atto-lang/atto-cli) route: `atto deploy plan INPUT.json` or `atto deploy plan --live INPUT.json`. The former delegates advisory planning to the topology extension; the latter reads an exact target/candidate descriptor and requests current inventory via the read-only planning API. ATTO_TOPOLOGY_CLI selects the extension; live mode uses ATTO_CONTROL_URL and ATTO_CONTROL_TOKEN. Neither is an apply operation. See [topology planner #38](https://github.com/atto-lang/atto-deploy-stack.rs/pull/38).
 

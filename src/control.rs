@@ -1,0 +1,279 @@
+//! One request per connection over a Unix socket, with safe resending.
+
+use std::fmt;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+
+const PROTOCOL: &str = "atto-deploy-control/1";
+const MAX_REPLY: u64 = 1 << 20;
+/// The largest request the endpoint reads, including the newline.
+const MAX_REQUEST: usize = 4096;
+
+/// An operation ID issued by the process. It names one change, once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OperationId {
+    pub namespace: u64,
+    pub sequence: u64,
+}
+
+impl fmt::Display for OperationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.namespace, self.sequence)
+    }
+}
+
+impl FromStr for OperationId {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        s.split_once(':')
+            .and_then(|(n, q)| Some(Self { namespace: n.parse().ok()?, sequence: q.parse().ok()? }))
+            .ok_or_else(|| format!("'{s}' is not an operation ID (expected NAMESPACE:SEQUENCE)"))
+    }
+}
+
+#[derive(Debug)]
+pub enum Error {
+    /// The request never reached the process, so nothing changed.
+    NotSent(String),
+    /// The request may have run, and no reply says so.
+    NoReply(String),
+    /// The reply does not follow the protocol.
+    BadReply(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotSent(m) => write!(f, "nothing was sent: {m}"),
+            Self::NoReply(m) => write!(f, "no reply: {m}"),
+            Self::BadReply(m) => write!(f, "unexpected reply: {m}"),
+        }
+    }
+}
+
+/// A parsed reply: the status and its `key<TAB>value` lines in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub code: u32,
+    pub status: String,
+    pub fields: Vec<(String, String)>,
+}
+
+impl Reply {
+    pub fn ok(&self) -> bool {
+        self.code == 0
+    }
+
+    /// The first value of `key`.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    /// The fields of one cohort of an `inspect` reply.
+    pub fn cohort(&self, name: &str) -> Option<&[(String, String)]> {
+        let start = self.fields.iter().position(|(k, v)| k == "cohort" && v == name)?;
+        let rest = &self.fields[start + 1..];
+        let end = rest.iter().position(|(k, _)| k == "cohort").unwrap_or(rest.len());
+        Some(&rest[..end])
+    }
+
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        let bad = |m: &str| Error::BadReply(m.to_string());
+        let body = text.strip_suffix("end\n").ok_or_else(|| bad("it was cut short"))?;
+        let mut lines = body.lines();
+        let head: Vec<&str> = lines.next().unwrap_or_default().split('\t').collect();
+        let [PROTOCOL, code, status] = head[..] else {
+            return Err(bad("it does not speak atto-deploy-control/1"));
+        };
+        let code = code.parse().map_err(|_| bad("the status is not a number"))?;
+        let fields = lines
+            .map(|l| l.split_once('\t').map(|(k, v)| (k.to_string(), v.to_string())))
+            .collect::<Option<_>>()
+            .ok_or_else(|| bad("a line has no value"))?;
+        Ok(Self { code, status: status.to_string(), fields })
+    }
+}
+
+/// A change to one cohort.
+#[derive(Clone, Debug)]
+pub enum Change {
+    Stage { sha256: String, image: PathBuf },
+    Traffic { bps: u32 },
+    Promote,
+    Abort,
+}
+
+impl Change {
+    fn line(&self, cohort: &str, id: OperationId, epoch: u64) -> Result<String, Error> {
+        let (verb, rest) = match self {
+            Self::Stage { sha256, image } => {
+                let image = image.to_str().ok_or_else(|| Error::NotSent("the image path is not UTF-8".into()))?;
+                ("stage", format!("\t{sha256}\t{image}"))
+            }
+            Self::Traffic { bps } => ("traffic", format!("\t{bps}")),
+            Self::Promote => ("promote", String::new()),
+            Self::Abort => ("abort", String::new()),
+        };
+        Ok(format!("{verb}\t{cohort}\t{}\t{}\t{epoch}{rest}", id.namespace, id.sequence))
+    }
+}
+
+pub struct Client {
+    socket: PathBuf,
+    timeout: Duration,
+}
+
+impl Client {
+    pub fn new(socket: impl AsRef<Path>, timeout: Duration) -> Self {
+        Self { socket: socket.as_ref().to_path_buf(), timeout }
+    }
+
+    fn call(&self, request: &str) -> Result<Reply, Error> {
+        let line = format!("{PROTOCOL}\t{request}\n");
+        let tabs = |s: &str| s.matches('\t').count();
+        if line.len() > MAX_REQUEST || line.matches('\n').count() != 1 || line.contains('\0') || tabs(&line) > 7 {
+            return Err(Error::NotSent("an argument is too long or contains a tab, newline or NUL".into()));
+        }
+        let not_sent = |e: std::io::Error| Error::NotSent(format!("{}: {e}", self.socket.display()));
+        let mut stream = UnixStream::connect(&self.socket).map_err(not_sent)?;
+        stream.set_read_timeout(Some(self.timeout)).map_err(not_sent)?;
+        stream.set_write_timeout(Some(self.timeout)).map_err(not_sent)?;
+        // From here on the process may have read the request.
+        let no_reply = |e: std::io::Error| Error::NoReply(e.to_string());
+        stream.write_all(line.as_bytes()).map_err(no_reply)?;
+        let mut text = String::new();
+        stream.take(MAX_REPLY).read_to_string(&mut text).map_err(no_reply)?;
+        if !text.ends_with("end\n") {
+            return Err(Error::NoReply("the connection closed early".into()));
+        }
+        Reply::parse(&text)
+    }
+
+    pub fn inspect(&self) -> Result<Reply, Error> {
+        self.call("inspect")
+    }
+
+    pub fn issue(&self, cohort: &str) -> Result<Result<OperationId, Reply>, Error> {
+        let reply = self.call(&format!("issue\t{cohort}"))?;
+        if !reply.ok() {
+            return Ok(Err(reply));
+        }
+        let id = reply.get("operation").unwrap_or_default().parse().map_err(Error::BadReply)?;
+        Ok(Ok(id))
+    }
+
+    pub fn receipt(&self, cohort: &str, id: OperationId) -> Result<Reply, Error> {
+        self.call(&format!("receipt\t{cohort}\t{}\t{}", id.namespace, id.sequence))
+    }
+
+    /// Send one change. If the reply is lost, send the identical request again
+    /// under the same ID: the process runs it at most once and answers with the
+    /// first result.
+    pub fn change(
+        &self,
+        cohort: &str,
+        id: OperationId,
+        epoch: u64,
+        change: &Change,
+        resends: u32,
+    ) -> Result<Reply, Error> {
+        let line = change.line(cohort, id, epoch)?;
+        let mut maybe_ran = None;
+        for _ in 0..=resends {
+            match self.call(&line) {
+                Err(Error::NoReply(m)) => maybe_ran = Some(m),
+                // An earlier attempt may have run, so "not sent" no longer
+                // means that nothing changed.
+                Err(Error::NotSent(m)) if maybe_ran.is_some() => maybe_ran = Some(m),
+                other => return other,
+            }
+        }
+        Err(Error::NoReply(maybe_ran.unwrap_or_default()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+
+    const OK: &str = "atto-deploy-control/1\t0\tOK\nran\t1\nend\n";
+    const ID: OperationId = OperationId { namespace: 9, sequence: 4 };
+
+    /// Serve one connection per entry; `None` reads the request and hangs up.
+    fn serve(name: &str, replies: Vec<Option<&'static str>>) -> (PathBuf, thread::JoinHandle<Vec<String>>) {
+        let path = std::env::temp_dir().join(format!("atto-deploy-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let socket = path.clone();
+        let seen = thread::spawn(move || {
+            let seen = replies
+                .into_iter()
+                .map(|reply| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                    if let Some(reply) = reply {
+                        stream.write_all(reply.as_bytes()).unwrap();
+                    }
+                    line
+                })
+                .collect();
+            std::fs::remove_file(&path).unwrap();
+            seen
+        });
+        (socket, seen)
+    }
+
+    #[test]
+    fn resends_the_identical_request_after_a_lost_or_cut_reply() {
+        let cut = "atto-deploy-control/1\t0\tOK\nran\t1\n";
+        let (socket, seen) = serve("lost", vec![None, Some(cut), Some(OK)]);
+        let client = Client::new(&socket, Duration::from_secs(5));
+        let reply = client.change("counter", ID, 7, &Change::Traffic { bps: 100 }, 3).unwrap();
+        assert!(reply.ok());
+        let seen = seen.join().unwrap();
+        assert_eq!(seen[0], "atto-deploy-control/1\ttraffic\tcounter\t9\t4\t7\t100\n");
+        assert!(seen.iter().all(|line| *line == seen[0]));
+    }
+
+    #[test]
+    fn a_process_that_dies_after_the_first_send_is_not_reported_as_unchanged() {
+        let (socket, seen) = serve("died", vec![None]);
+        let client = Client::new(&socket, Duration::from_secs(5));
+        let result = client.change("counter", ID, 7, &Change::Promote, 3);
+        assert!(matches!(result, Err(Error::NoReply(_))));
+        seen.join().unwrap();
+    }
+
+    #[test]
+    fn a_missing_process_means_nothing_was_sent() {
+        let client = Client::new("/nonexistent/atto.sock", Duration::from_secs(1));
+        assert!(matches!(client.change("c", ID, 1, &Change::Abort, 3), Err(Error::NotSent(_))));
+    }
+
+    #[test]
+    fn arguments_cannot_add_fields_or_lines() {
+        let client = Client::new("/nonexistent/atto.sock", Duration::from_secs(1));
+        for image in ["/a\tb", "/a\nb", "/a\0b"] {
+            let change = Change::Stage { sha256: "0".repeat(64), image: image.into() };
+            let Err(Error::NotSent(m)) = client.change("c", ID, 1, &change, 0) else { panic!("{image:?}") };
+            assert!(m.contains("tab"), "{m}");
+        }
+    }
+
+    #[test]
+    fn splits_inspect_by_cohort() {
+        let text = "atto-deploy-control/1\t0\tOK\npid\t5\ncohort\ta\nepoch\t1\ncohort\tb\nepoch\t2\nend\n";
+        let reply = Reply::parse(text).unwrap();
+        assert_eq!(reply.cohort("a").unwrap(), [("epoch".to_string(), "1".to_string())]);
+        assert_eq!(reply.cohort("b").unwrap(), [("epoch".to_string(), "2".to_string())]);
+        assert!(reply.cohort("c").is_none());
+        assert!(matches!(Reply::parse("HTTP/1.1 200\nend\n"), Err(Error::BadReply(_))));
+    }
+}

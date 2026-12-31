@@ -1,11 +1,11 @@
-# Packaging descriptor only; this scaffold is not release-qualified.
+# Packaging descriptor only; this command is not release-qualified.
 schema_version = "1"
 
 [package]
 name = "atto-deploy"
 version = "0.1.0"
 kind = "cli"
-description = "Atto deployment CLI scaffold (not operational)"
+description = "Change the code of live actors in a running Atto process"
 license = "UNLICENSED"
 
 [package.repository]

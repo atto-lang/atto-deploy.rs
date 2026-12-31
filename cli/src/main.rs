@@ -1,15 +1,252 @@
+//! `atto-deploy`: change the code of live actors in one running Atto process.
+
 use std::process::ExitCode;
 
+const USAGE: &str = "\
+atto-deploy: change the code of live actors in one running Atto process
+
+Usage:
+  atto-deploy inspect  --socket PATH
+  atto-deploy stage    --socket PATH --cohort NAME --image FILE --sha256 HEX
+  atto-deploy traffic  --socket PATH --cohort NAME --percent N
+  atto-deploy rollback --socket PATH --cohort NAME
+  atto-deploy promote  --socket PATH --cohort NAME
+  atto-deploy abort    --socket PATH --cohort NAME
+  atto-deploy receipt  --socket PATH --cohort NAME --operation ID
+
+  stage     load a new version next to the current one; it gets no traffic yet
+  traffic   run the new version for N percent of the cohort's actors (0-100, up
+            to two decimals)
+  rollback  the same as traffic --percent 0
+  promote   make the new version the current one; needs 100 percent
+  abort     drop the new version; needs 0 percent
+  receipt   show what an earlier operation did
+
+Options:
+  --socket PATH    control socket of the process (default: $ATTO_DEPLOY_SOCKET)
+  --sha256 HEX     expected digest of FILE. Take it from your build record, not
+                   from FILE itself
+  --epoch N        refuse the change unless the cohort is at routing epoch N
+                   (default: the epoch read just before the change)
+  --timeout SECS   wait this long for each reply (default: 30)
+
+Output is one key<TAB>value per line.
+
+Exit status:
+  0  done
+  1  the process refused; the reason is on the first line
+  2  bad arguments, or the process could not be reached; nothing changed
+  3  no reply: the change may have run. Use `receipt` with the printed ID
+
+Planning is separate: see `atto deploy plan` in the atto launcher.";
+
+#[cfg(unix)]
 fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        println!("atto-deploy (Rust scaffold; planning and apply unavailable)\nUse the existing reference workflow for experimental planning.");
-        return ExitCode::SUCCESS;
-    }
-    if args.len() == 1 && args[0] == "--version" {
-        println!("atto-deploy {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
-    eprintln!("Rust deployment commands are not implemented; no action taken.");
+    unix::main()
+}
+
+#[cfg(not(unix))]
+fn main() -> ExitCode {
+    eprintln!("atto-deploy needs Unix sockets; no action taken.");
     ExitCode::from(2)
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::USAGE;
+    use atto_deploy_core::control::{Change, Client, Error, OperationId, Reply};
+    use std::collections::BTreeMap;
+    use std::process::ExitCode;
+    use std::time::Duration;
+
+    const RESENDS: u32 = 3;
+
+    enum Failure {
+        /// Bad arguments or an unreachable process: nothing changed.
+        NoAction(String),
+        Refused(Reply),
+        Unknown(String),
+    }
+
+    impl From<Error> for Failure {
+        fn from(e: Error) -> Self {
+            Self::NoAction(e.to_string())
+        }
+    }
+
+    pub fn main() -> ExitCode {
+        let args: Result<Vec<String>, _> = std::env::args_os().skip(1).map(|a| a.into_string()).collect();
+        let Ok(args) = args else {
+            eprintln!("an argument is not UTF-8; no action taken.");
+            return ExitCode::from(2);
+        };
+        match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["--help" | "-h"] => {
+                println!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            ["--version"] => {
+                println!("atto-deploy {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            _ => {}
+        }
+        match run(&args) {
+            Ok(reply) => {
+                print(&reply);
+                ExitCode::SUCCESS
+            }
+            Err(Failure::Refused(reply)) => {
+                print(&reply);
+                eprintln!("refused: {}", reply.status);
+                ExitCode::from(1)
+            }
+            Err(Failure::NoAction(m)) => {
+                eprintln!("{m}; no action taken. See atto-deploy --help.");
+                ExitCode::from(2)
+            }
+            Err(Failure::Unknown(m)) => {
+                eprintln!("{m}");
+                ExitCode::from(3)
+            }
+        }
+    }
+
+    fn print(reply: &Reply) {
+        println!("status\t{}", reply.status);
+        for (key, value) in &reply.fields {
+            println!("{key}\t{value}");
+        }
+    }
+
+    fn accept(reply: Reply) -> Result<Reply, Failure> {
+        if reply.ok() { Ok(reply) } else { Err(Failure::Refused(reply)) }
+    }
+
+    /// Hundredths of a percent, read digit by digit so that nothing is rounded.
+    pub fn basis_points(text: &str) -> Option<u32> {
+        let (whole, part) = text.split_once('.').unwrap_or((text, "0"));
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if !digits(whole) || !digits(part) || part.len() > 2 || whole.len() > 3 {
+            return None;
+        }
+        let hundredths: u32 = format!("{part:0<2}").parse().ok()?;
+        let bps = whole.parse::<u32>().ok()? * 100 + hundredths;
+        (bps <= 10_000).then_some(bps)
+    }
+
+    struct Options(BTreeMap<String, String>);
+
+    impl Options {
+        fn parse(verb: &str, args: &[String]) -> Result<Self, String> {
+            let extra: &[&str] = match verb {
+                "inspect" => &[],
+                "stage" => &["--cohort", "--epoch", "--image", "--sha256"],
+                "traffic" => &["--cohort", "--epoch", "--percent"],
+                "rollback" | "promote" | "abort" => &["--cohort", "--epoch"],
+                "receipt" => &["--cohort", "--operation"],
+                _ => return Err(format!("unknown command '{verb}'")),
+            };
+            let mut found = BTreeMap::new();
+            let mut args = args.iter();
+            while let Some(name) = args.next() {
+                if !["--socket", "--timeout"].contains(&name.as_str()) && !extra.contains(&name.as_str()) {
+                    return Err(format!("'{verb}' does not take '{name}'"));
+                }
+                let value = args.next().ok_or_else(|| format!("{name} needs a value"))?;
+                if found.insert(name.clone(), value.clone()).is_some() {
+                    return Err(format!("{name} is given twice"));
+                }
+            }
+            Ok(Self(found))
+        }
+
+        fn need(&self, name: &str) -> Result<&str, Failure> {
+            self.0.get(name).map(String::as_str).ok_or_else(|| Failure::NoAction(format!("{name} is required")))
+        }
+
+        fn number(&self, name: &str) -> Result<Option<u64>, Failure> {
+            let parse = |v: &String| v.parse().map_err(|_| Failure::NoAction(format!("{name} needs a whole number")));
+            self.0.get(name).map(parse).transpose()
+        }
+    }
+
+    fn run(args: &[String]) -> Result<Reply, Failure> {
+        let (verb, rest) = args.split_first().ok_or_else(|| Failure::NoAction("no command".into()))?;
+        let options = Options::parse(verb, rest).map_err(Failure::NoAction)?;
+        let change = match verb.as_str() {
+            "stage" => {
+                let sha256 = options.need("--sha256")?.to_ascii_lowercase();
+                if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(Failure::NoAction("--sha256 needs 64 hexadecimal digits".into()));
+                }
+                let image = options.need("--image")?;
+                // The process has its own working directory.
+                let image = std::fs::canonicalize(image).map_err(|e| Failure::NoAction(format!("{image}: {e}")))?;
+                Some(Change::Stage { sha256, image })
+            }
+            "traffic" => {
+                let bps = basis_points(options.need("--percent")?);
+                let bps = bps.ok_or_else(|| Failure::NoAction("--percent needs 0 to 100, with at most two decimals".into()))?;
+                Some(Change::Traffic { bps })
+            }
+            "rollback" => Some(Change::Traffic { bps: 0 }),
+            "promote" => Some(Change::Promote),
+            "abort" => Some(Change::Abort),
+            _ => None,
+        };
+        let timeout = options.number("--timeout")?.unwrap_or(30);
+        if !(1..=3600).contains(&timeout) {
+            return Err(Failure::NoAction("--timeout needs 1 to 3600 seconds".into()));
+        }
+        let socket = match options.0.get("--socket") {
+            Some(path) => path.clone(),
+            None => std::env::var("ATTO_DEPLOY_SOCKET").map_err(|_| Failure::NoAction("--socket is required".into()))?,
+        };
+        let client = Client::new(socket, Duration::from_secs(timeout));
+        if verb == "inspect" {
+            return accept(client.inspect()?);
+        }
+        let cohort = options.need("--cohort")?;
+        let Some(change) = change else {
+            let id: OperationId = options.need("--operation")?.parse().map_err(Failure::NoAction)?;
+            return accept(client.receipt(cohort, id)?);
+        };
+        let epoch = match options.number("--epoch")? {
+            Some(epoch) => epoch,
+            None => current_epoch(&client, cohort)?,
+        };
+        let id = client.issue(cohort)?.map_err(Failure::Refused)?;
+        // Printed before the change, so it is known even if this process dies.
+        eprintln!("operation {id}");
+        match client.change(cohort, id, epoch, &change, RESENDS) {
+            Ok(reply) => accept(reply),
+            Err(Error::NotSent(m)) => Err(Failure::NoAction(m)),
+            Err(e) => Err(Failure::Unknown(format!(
+                "{e}. The change may have run. Check: atto-deploy receipt --cohort {cohort} --operation {id}"
+            ))),
+        }
+    }
+
+    fn current_epoch(client: &Client, cohort: &str) -> Result<u64, Failure> {
+        let inventory = accept(client.inspect()?)?;
+        let fields = inventory.cohort(cohort).ok_or_else(|| Failure::NoAction(format!("no cohort named '{cohort}'")))?;
+        let epoch = fields.iter().find(|(k, _)| k == "epoch").and_then(|(_, v)| v.parse().ok());
+        epoch.ok_or_else(|| Failure::NoAction("the process did not report a routing epoch".into()))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::basis_points;
+
+        #[test]
+        fn percentages_are_exact() {
+            for (text, bps) in [("0", 0), ("1", 100), ("0.01", 1), ("0.5", 50), ("12.34", 1234), ("100", 10_000), ("100.00", 10_000)] {
+                assert_eq!(basis_points(text), Some(bps), "{text}");
+            }
+            for text in ["", ".", "1.", ".5", "-1", "+1", "100.01", "101", "0.001", "1e2", "NaN", "1%"] {
+                assert_eq!(basis_points(text), None, "{text}");
+            }
+        }
+    }
 }
