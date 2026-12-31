@@ -104,6 +104,11 @@ pub enum Change {
     Traffic { bps: u32 },
     Promote,
     Abort,
+    /// The process raises traffic through `steps_bps` by itself, and promotes
+    /// or rolls back. Each step needs `samples` good messages within `step_ms`.
+    Canary { steps_bps: Vec<u32>, samples: u64, step_ms: u64, failures: u64 },
+    /// Stop the running canary and drop its version.
+    CancelCanary,
 }
 
 impl Change {
@@ -116,6 +121,12 @@ impl Change {
             Self::Traffic { bps } => ("traffic", format!("\t{bps}")),
             Self::Promote => ("promote", String::new()),
             Self::Abort => ("abort", String::new()),
+            Self::Canary { steps_bps, samples, step_ms, failures } => {
+                let steps: Vec<_> = steps_bps.iter().map(u32::to_string).collect();
+                ("canary-start", format!("\t{}\t{samples},{step_ms},{failures}", steps.join(",")))
+            }
+            // It always applies, so it carries no epoch.
+            Self::CancelCanary => return Ok(format!("canary-cancel\t{cohort}\t{}\t{}", id.namespace, id.sequence)),
         };
         Ok(format!("{verb}\t{cohort}\t{}\t{}\t{epoch}{rest}", id.namespace, id.sequence))
     }
@@ -255,6 +266,13 @@ mod tests {
     fn a_missing_process_means_nothing_was_sent() {
         let client = Client::new("/nonexistent/atto.sock", Duration::from_secs(1));
         assert!(matches!(client.change("c", ID, 1, &Change::Abort, 3), Err(Error::NotSent(_))));
+    }
+
+    #[test]
+    fn canary_requests_match_the_wire_format() {
+        let start = Change::Canary { steps_bps: vec![100, 10_000], samples: 20, step_ms: 60_000, failures: 0 };
+        assert_eq!(start.line("c", ID, 7).unwrap(), "canary-start\tc\t9\t4\t7\t100,10000\t20,60000,0");
+        assert_eq!(Change::CancelCanary.line("c", ID, 7).unwrap(), "canary-cancel\tc\t9\t4");
     }
 
     #[test]

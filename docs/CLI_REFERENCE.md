@@ -7,7 +7,8 @@
 | `inspect` | Show each cohort: epoch, traffic share, members, current and staged image |
 | `stage --cohort C --image FILE --sha256 HEX` | Load a new version next to the current one, without traffic |
 | `traffic --cohort C --percent N` | Run the new version for N percent of the cohort's actors (0 to 100, up to two decimals) |
-| `rollback --cohort C` | Same as `traffic --percent 0` |
+| `canary --cohort C --steps LIST --samples N --step-timeout SECS` | Let the process raise the traffic by itself, then promote the new version or roll it back |
+| `rollback --cohort C` | Same as `traffic --percent 0`; also stops a running canary |
 | `promote --cohort C` | Make the new version current; needs 100 percent |
 | `abort --cohort C` | Drop the new version; needs 0 percent |
 | `receipt --cohort C --operation ID` | Show what an earlier operation did |
@@ -15,6 +16,12 @@
 All take `--socket PATH` (or `ATTO_DEPLOY_SOCKET`) and `--timeout SECS`. Changes also take `--epoch N`, which refuses the change if someone else has changed the routing since epoch N.
 
 Exit status: 0 done; 1 refused by the process; 2 bad arguments or process unreachable, nothing changed; 3 no reply, so the change may have run. In case 3 use `receipt` with the operation ID printed on stderr. With several processes there is also 4: some have the change and some do not.
+
+## Automatic canary
+
+`atto-deploy canary --cohort C --steps 1,10,50,100 --samples 500 --step-timeout 120` starts a canary for a staged version. In each step the new version must handle `--samples` good messages before `--step-timeout` runs out. More than `--failures` failures (default 0) or a timeout rolls it back and drops it.
+
+The command shows progress on stderr and waits for the result: 0 promoted, 1 not promoted, 3 lost sight of it. The canary runs in the process and goes on without the command; `--wait SECS` stops waiting earlier and `--wait 0` does not wait. It takes one process.
 
 ## Several processes
 
@@ -27,7 +34,7 @@ Repeat `--socket` to change several processes on one machine:
 
 `--epoch` and `receipt` take one process.
 
-Limits: processes on one machine, LLVM backend only, Unix only, and no automatic canary. A promoted version survives a restart only if the process has a store; `inspect` shows `after_restart`, and `promote` prints a warning on stderr (exit status still 0) when a restart would run something else. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
+Limits: processes on one machine, LLVM backend only, Unix only, and an automatic canary covers one process. A promoted version survives a restart only if the process has a store; `inspect` shows `after_restart`, and `promote` prints a warning on stderr (exit status still 0) when a restart would run something else. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
 
 Current [launcher](https://github.com/atto-lang/atto-cli) route: `atto deploy plan INPUT.json` or `atto deploy plan --live INPUT.json`. The former delegates advisory planning to the topology extension; the latter reads an exact target/candidate descriptor and requests current inventory via the read-only planning API. ATTO_TOPOLOGY_CLI selects the extension; live mode uses ATTO_CONTROL_URL and ATTO_CONTROL_TOKEN. Neither is an apply operation. See [topology planner #38](https://github.com/atto-lang/atto-deploy-stack.rs/pull/38).
 

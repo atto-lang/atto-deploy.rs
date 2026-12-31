@@ -9,6 +9,7 @@ Usage:
   atto-deploy inspect  --socket PATH
   atto-deploy stage    --socket PATH --cohort NAME --image FILE --sha256 HEX
   atto-deploy traffic  --socket PATH --cohort NAME --percent N
+  atto-deploy canary   --socket PATH --cohort NAME --steps LIST --samples N --step-timeout SECS
   atto-deploy rollback --socket PATH --cohort NAME
   atto-deploy promote  --socket PATH --cohort NAME
   atto-deploy abort    --socket PATH --cohort NAME
@@ -17,7 +18,10 @@ Usage:
   stage     load a new version next to the current one; it gets no traffic yet
   traffic   run the new version for N percent of the cohort's actors (0-100, up
             to two decimals)
-  rollback  the same as traffic --percent 0
+  canary    let the process raise the traffic by itself, promote the new version
+            after the last step, or roll it back. Waits for the result
+  rollback  the same as traffic --percent 0. Also stops a running canary, which
+            drops the new version
   promote   make the new version the current one; needs 100 percent. Warns if
             the process would not run it again after a restart
   abort     drop the new version; needs 0 percent
@@ -30,13 +34,20 @@ Options:
                    from FILE itself
   --epoch N        refuse the change unless the cohort is at routing epoch N
                    (default: the epoch read just before the change)
+  --steps LIST     percentages, rising and ending in 100, such as 1,10,50,100
+  --samples N      good messages the new version must handle in each step
+  --step-timeout SECS   roll back if a step takes longer
+  --failures N     failures allowed over the whole canary (default: 0)
+  --wait SECS      stop waiting after this long; the canary goes on (0: do not
+                   wait. Default: wait for the result)
   --timeout SECS   wait this long for each reply (default: 30)
 
 Output is one key<TAB>value per line.
 
 Exit status:
   0  done
-  1  the process refused; the reason is on the first line
+  1  the process refused; the reason is on the first line. For canary also:
+     the new version was not promoted
   2  bad arguments, or the process could not be reached; nothing changed
   3  no reply: the change may have run. Use `receipt` with the printed ID
   4  several processes: some have the change and some do not
@@ -71,7 +82,7 @@ mod unix {
     use std::time::Duration;
 
     const RESENDS: u32 = 3;
-    const VERBS: [&str; 7] = ["inspect", "stage", "traffic", "rollback", "promote", "abort", "receipt"];
+    const VERBS: [&str; 8] = ["inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt"];
 
     enum Failure {
         /// Bad arguments or an unreachable process: nothing changed.
@@ -178,6 +189,7 @@ mod unix {
                 "inspect" => &[],
                 "stage" => &["--cohort", "--epoch", "--image", "--sha256"],
                 "traffic" => &["--cohort", "--epoch", "--percent"],
+                "canary" => &["--cohort", "--epoch", "--steps", "--samples", "--step-timeout", "--failures", "--wait"],
                 "rollback" | "promote" | "abort" => &["--cohort", "--epoch"],
                 "receipt" => &["--cohort", "--operation"],
                 _ => return Err(format!("unknown command '{verb}'")),
@@ -231,6 +243,24 @@ mod unix {
                 let bps = bps.ok_or_else(|| Failure::NoAction("--percent needs 0 to 100, with at most two decimals".into()))?;
                 Some(Change::Traffic { bps })
             }
+            "canary" => {
+                let steps: Option<Vec<u32>> = options.need("--steps")?.split(',').map(basis_points).collect();
+                let rising = |s: &Vec<u32>| s[0] > 0 && s.windows(2).all(|w| w[0] < w[1]) && s.last() == Some(&10_000);
+                let steps_bps = steps.filter(|s| s.len() <= 16 && rising(s)).ok_or_else(|| {
+                    Failure::NoAction("--steps needs up to 16 rising percentages that end in 100, such as 1,10,50,100".into())
+                })?;
+                let positive = |name: &str| match options.number(name)? {
+                    Some(n) if n > 0 && n <= u64::from(u32::MAX) => Ok(n),
+                    Some(_) => Err(Failure::NoAction(format!("{name} is out of range"))),
+                    None => Err(Failure::NoAction(format!("{name} is required"))),
+                };
+                Some(Change::Canary {
+                    steps_bps,
+                    samples: positive("--samples")?,
+                    step_ms: positive("--step-timeout")? * 1000,
+                    failures: options.number("--failures")?.unwrap_or(0).min(u64::from(u32::MAX)),
+                })
+            }
             "rollback" => Some(Change::Traffic { bps: 0 }),
             "promote" => Some(Change::Promote),
             "abort" => Some(Change::Abort),
@@ -269,11 +299,69 @@ mod unix {
             let id: OperationId = options.need("--operation")?.parse().map_err(Failure::NoAction)?;
             return accept(client.receipt(cohort, id)?);
         };
-        let epoch = match options.number("--epoch")? {
-            Some(epoch) => epoch,
-            None => view(client, cohort)?.epoch,
-        };
-        apply(client, cohort, epoch, change)
+        let given = options.number("--epoch")?;
+        let mut epoch = given;
+        if given.is_none() || is_rollback(change) {
+            let seen = view(client, cohort)?;
+            if is_rollback(change) && seen.canary && given.is_none_or(|g| g == seen.epoch) {
+                return apply(client, cohort, seen.epoch, &Change::CancelCanary);
+            }
+            epoch = given.or(Some(seen.epoch));
+        }
+        let started = apply(client, cohort, epoch.expect("set above"), change)?;
+        match (change, options.number("--wait")?) {
+            (Change::Canary { .. }, Some(0)) => Ok(started),
+            (Change::Canary { .. }, limit) => watch(client, cohort, limit.map(Duration::from_secs)),
+            _ => Ok(started),
+        }
+    }
+
+    /// Follow a canary to its end. The process runs it; this only looks.
+    fn watch(client: &Client, cohort: &str, limit: Option<Duration>) -> Result<Reply, Failure> {
+        eprintln!("the canary runs in the process and goes on if this command stops; `rollback` ends it");
+        let start = std::time::Instant::now();
+        let (mut shown, mut silent) = (String::new(), 0);
+        let lost = |why: &str| Failure::Unknown(format!("{why}. Check: atto-deploy inspect"));
+        loop {
+            let reply = match client.inspect() {
+                Ok(reply) if reply.ok() => reply,
+                Ok(reply) => return Err(Failure::Refused(reply)),
+                Err(e) if silent == 3 => return Err(lost(&format!("lost the process during the canary: {e}"))),
+                Err(_) => {
+                    silent += 1;
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+            };
+            silent = 0;
+            let fields = reply.cohort(cohort).ok_or_else(|| lost("the cohort is gone"))?.to_vec();
+            let reply = Reply { fields, ..reply };
+            let get = |key| reply.get(key).unwrap_or("?");
+            let now = format!("step {}, {} of {} actors", get("canary_step"), get("on_candidate"), get("members"));
+            match reply.get("canary") {
+                Some("running" | "rolling-back") if now != shown => {
+                    eprintln!("{now}");
+                    shown = now;
+                }
+                Some("running" | "rolling-back") => {}
+                Some("promoted") => {
+                    if let Some(warning) = restart_warning(&reply) {
+                        eprintln!("{warning}");
+                    }
+                    return Ok(reply);
+                }
+                Some(end) => {
+                    eprintln!("{end} in step {}: {} failures, {} good messages", get("canary_step"), get("canary_failures"), get("canary_samples"));
+                    let status = format!("CANARY_{}", end.to_uppercase().replace('-', "_"));
+                    return Err(Failure::Refused(Reply { status, ..reply }));
+                }
+                None => return Err(lost("someone else has staged another version since")),
+            }
+            if limit.is_some_and(|l| start.elapsed() >= l) {
+                return Err(lost("the canary is still running"));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     fn apply(client: &Client, cohort: &str, epoch: u64, change: &Change) -> Result<Reply, Failure> {
@@ -346,6 +434,7 @@ mod unix {
                         let seen = view(client, cohort)?;
                         match plan(change, std::slice::from_ref(&seen)).map_err(Failure::NoAction)?[0] {
                             Step::Already => Ok(None),
+                            Step::Run if seen.canary => apply(client, cohort, seen.epoch, &Change::CancelCanary).map(Some),
                             Step::Run => apply(client, cohort, seen.epoch, change).map(Some),
                         }
                     })
