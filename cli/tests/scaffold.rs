@@ -12,6 +12,8 @@ fn bad_requests_fail_closed() {
         &["plan"],
         &["apply"],
         &["--help", "apply"],
+        &["apply", "--help"],
+        &["promote", "--cohort", "c", "--help"],
         &["inspect"],
         &["promote", "--socket", "/nonexistent/s"],
         &["promote", "--socket", "/nonexistent/s", "--cohort", "c"],
@@ -34,6 +36,11 @@ fn help_and_version_are_explicit() {
     let help = run(&["--help"]);
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("Exit status"));
+    for verb in ["inspect", "stage", "traffic", "rollback", "promote", "abort", "receipt"] {
+        let out = run(&[verb, "--help"]);
+        assert!(out.status.success(), "{verb}");
+        assert_eq!(out.stdout, help.stdout, "{verb}");
+    }
     let version = run(&["--version"]);
     assert!(version.status.success());
     assert_eq!(String::from_utf8_lossy(&version.stdout).trim(), concat!("atto-deploy ", env!("CARGO_PKG_VERSION")));
