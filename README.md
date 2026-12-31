@@ -1,6 +1,12 @@
 # atto-deploy.rs
 
-Dependency-aware deployment planning for `atto deploy`. Integrate the existing workspace planner in atto-proof-of-concepts #12, not a competing implementation. Compare actual deployed artifact inventory against desired exact Git trees; distinguish rebuild, verify, redeploy, migration, retirement and infrastructure reconciliation. Never execute a plan implicitly. Use atto-arch as the graph authority and std.theatre.deployment for runtime upgrades.
+Dependency-aware deployment planning for `atto deploy`. Integrate the existing workspace planner in atto-proof-of-concepts #12, not a competing implementation. Compare actual deployed artifact inventory against desired exact Git trees; distinguish rebuild, verify, redeploy, migration, retirement and infrastructure reconciliation. Never execute a plan implicitly. Use the Architecture IR and graph verifier in [atto-spec](https://github.com/atto-lang/atto-spec) (folded from archived `atto-arch` and `atto-arch-verifier`) as the graph authority and `std.theatre.deployment` for runtime upgrades.
+
+## Provider adapters (`providers/`, folded from archived `atto-deploy-providers`)
+
+`providers/` contains the folded history and reference modules from archived `atto-lang/atto-deploy-providers` (preserved as tags `atto-deploy-providers/heads/*` and `atto-deploy-providers/pull/*`):
+- Signed Ed25519 outcome receipt verifier (`providers/src/receipt.mjs`, `providers/docs/receipt-v1.md`, `providers/test/receipt.test.mjs`, `providers/test/journal.integration.mjs`)
+- Fail-closed Cloudflare edge quota ledger, authenticated settlement, crash recovery, and Z3 induction proofs (`providers/src/quota-*.mjs`, `providers/test/quota-*.test.mjs`, `providers/verification/`)
 
 ## Integration
 
