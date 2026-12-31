@@ -18,7 +18,8 @@ Usage:
   traffic   run the new version for N percent of the cohort's actors (0-100, up
             to two decimals)
   rollback  the same as traffic --percent 0
-  promote   make the new version the current one; needs 100 percent
+  promote   make the new version the current one; needs 100 percent. Warns if
+            the process would not run it again after a restart
   abort     drop the new version; needs 0 percent
   receipt   show what an earlier operation did
 
@@ -100,6 +101,11 @@ mod unix {
         match run(&args) {
             Ok(reply) => {
                 print(&reply);
+                if reply.get("kind") == Some("promote") {
+                    if let Some(warning) = restart_warning(&reply) {
+                        eprintln!("{warning}");
+                    }
+                }
                 ExitCode::SUCCESS
             }
             Err(Failure::Refused(reply)) => {
@@ -123,6 +129,16 @@ mod unix {
         for (key, value) in &reply.fields {
             println!("{key}\t{value}");
         }
+    }
+
+    /// A process may promote a version without keeping it for its next start.
+    fn restart_warning(reply: &Reply) -> Option<String> {
+        let next = match reply.get("after_restart")? {
+            next if Some(next) == reply.get("stable") => return None,
+            "host" => "the version it was built with",
+            other => other,
+        };
+        Some(format!("warning: promoted, but after a restart this process would run {next}"))
     }
 
     fn accept(reply: Reply) -> Result<Reply, Failure> {
@@ -243,7 +259,20 @@ mod unix {
 
     #[cfg(test)]
     mod tests {
-        use super::basis_points;
+        use super::{basis_points, restart_warning};
+        use atto_deploy_core::control::Reply;
+
+        #[test]
+        fn a_promotion_that_a_restart_would_lose_gives_a_warning() {
+            let warning = |fields: &str| {
+                let text = format!("atto-deploy-control/1\t0\tOK\nkind\tpromote\n{fields}end\n");
+                restart_warning(&Reply::parse(&text).unwrap())
+            };
+            assert_eq!(warning("stable\tb\nafter_restart\tb\n"), None);
+            assert_eq!(warning(""), None); // an older process does not say
+            assert!(warning("stable\tb\nafter_restart\thost\n").unwrap().ends_with("the version it was built with"));
+            assert!(warning("stable\tb\nafter_restart\ta\n").unwrap().ends_with("would run a"));
+        }
 
         #[test]
         fn percentages_are_exact() {

@@ -16,7 +16,7 @@ All take `--socket PATH` (or `ATTO_DEPLOY_SOCKET`) and `--timeout SECS`. Changes
 
 Exit status: 0 done; 1 refused by the process; 2 bad arguments or process unreachable, nothing changed; 3 no reply, so the change may have run. In case 3 use `receipt` with the operation ID printed on stderr.
 
-Limits: one process at a time, LLVM backend only, Unix only, no automatic canary, and nothing survives a restart of the target process. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
+Limits: one process at a time, LLVM backend only, Unix only, and no automatic canary. A promoted version survives a restart only if the process has a store; `inspect` shows `after_restart`, and `promote` prints a warning on stderr (exit status still 0) when a restart would run something else. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
 
 Current [launcher](https://github.com/atto-lang/atto-cli) route: `atto deploy plan INPUT.json` or `atto deploy plan --live INPUT.json`. The former delegates advisory planning to the topology extension; the latter reads an exact target/candidate descriptor and requests current inventory via the read-only planning API. ATTO_TOPOLOGY_CLI selects the extension; live mode uses ATTO_CONTROL_URL and ATTO_CONTROL_TOKEN. Neither is an apply operation. See [topology planner #38](https://github.com/atto-lang/atto-deploy-stack.rs/pull/38).
 
