@@ -7,3 +7,6 @@ publish = false
 [workspace]
 members = ["cli"]
 resolver = "2"
+
+[dependencies]
+sha2 = "0.10"

@@ -6,7 +6,9 @@ const USAGE: &str = "\
 atto-deploy: change the code of live actors in running Atto processes
 
 Usage:
+  atto-deploy build    --source FILE [--out DIR]
   atto-deploy inspect  --socket PATH
+  atto-deploy stage    --socket PATH --cohort NAME --source FILE
   atto-deploy stage    --socket PATH --cohort NAME --image FILE --sha256 HEX
   atto-deploy traffic  --socket PATH --cohort NAME --percent N
   atto-deploy canary   --socket PATH --cohort NAME --steps LIST --samples N --step-timeout SECS
@@ -15,11 +17,14 @@ Usage:
   atto-deploy abort    --socket PATH --cohort NAME
   atto-deploy receipt  --socket PATH --cohort NAME --operation ID
 
+  build     compile an .atto actor and print the image, its digest and the
+            manifest of its state layout
   stage     load a new version next to the current one; it gets no traffic yet
   traffic   run the new version for N percent of the cohort's actors (0-100, up
             to two decimals)
   canary    let the process raise the traffic by itself, promote the new version
-            after the last step, or roll it back. Waits for the result
+            after the last step, or roll it back. Waits for the result. With
+            --source it builds and stages the version first
   rollback  the same as traffic --percent 0. Also stops a running canary, which
             drops the new version
   promote   make the new version the current one; needs 100 percent. Warns if
@@ -30,6 +35,13 @@ Usage:
 Options:
   --socket PATH    control socket of the process (default: $ATTO_DEPLOY_SOCKET).
                    Repeat it to change several processes on this machine
+  --source FILE    build this .atto file. Needs the LLVM compiler ($ATTOLANG_LLVMC,
+                   default: oreslang-llvmc) and a clang that reads its output
+                   ($CLANG, default: clang)
+  --out DIR        keep the built files there (build: default is this directory;
+                   otherwise they are removed after the process has loaded them)
+  --upgrade-from MANIFEST   manifest of the version in use: refuse to build a
+                   version whose state layout cannot take over from it
   --sha256 HEX     expected digest of FILE. Take it from your build record, not
                    from FILE itself
   --epoch N        refuse the change unless the cohort is at routing epoch N
@@ -75,14 +87,17 @@ fn main() -> ExitCode {
 #[cfg(unix)]
 mod unix {
     use super::USAGE;
+    use atto_deploy_core::build::{build, Built, Toolchain};
     use atto_deploy_core::control::{Change, Client, Error, OperationId, Reply};
     use atto_deploy_core::fleet::{is_rollback, plan, Step, View};
     use std::collections::BTreeMap;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::{Path, PathBuf};
     use std::process::ExitCode;
     use std::time::Duration;
 
     const RESENDS: u32 = 3;
-    const VERBS: [&str; 8] = ["inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt"];
+    const VERBS: [&str; 9] = ["build", "inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt"];
 
     enum Failure {
         /// Bad arguments or an unreachable process: nothing changed.
@@ -186,10 +201,11 @@ mod unix {
     impl Options {
         fn parse(verb: &str, args: &[String]) -> Result<Self, String> {
             let extra: &[&str] = match verb {
+                "build" => &["--source", "--out", "--upgrade-from"],
                 "inspect" => &[],
-                "stage" => &["--cohort", "--epoch", "--image", "--sha256"],
+                "stage" => &["--cohort", "--epoch", "--image", "--sha256", "--source", "--out", "--upgrade-from"],
                 "traffic" => &["--cohort", "--epoch", "--percent"],
-                "canary" => &["--cohort", "--epoch", "--steps", "--samples", "--step-timeout", "--failures", "--wait"],
+                "canary" => &["--cohort", "--epoch", "--steps", "--samples", "--step-timeout", "--failures", "--wait", "--source", "--out", "--upgrade-from"],
                 "rollback" | "promote" | "abort" => &["--cohort", "--epoch"],
                 "receipt" => &["--cohort", "--operation"],
                 _ => return Err(format!("unknown command '{verb}'")),
@@ -198,7 +214,8 @@ mod unix {
             let mut sockets = Vec::new();
             let mut args = args.iter();
             while let Some(name) = args.next() {
-                if !["--socket", "--timeout"].contains(&name.as_str()) && !extra.contains(&name.as_str()) {
+                let general = verb != "build" && ["--socket", "--timeout"].contains(&name.as_str());
+                if !general && !extra.contains(&name.as_str()) {
                     return Err(format!("'{verb}' does not take '{name}'"));
                 }
                 let value = args.next().ok_or_else(|| format!("{name} needs a value"))?;
@@ -224,10 +241,58 @@ mod unix {
         }
     }
 
+    /// A private directory for a build that nobody asked to keep.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Result<Self, Failure> {
+            let path = std::env::temp_dir().join(format!("atto-deploy-build-{}", std::process::id()));
+            let made = std::fs::DirBuilder::new().mode(0o700).create(&path);
+            made.map(|()| Self(path.clone())).map_err(|e| Failure::NoAction(format!("{}: {e}", path.display())))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn build_source(options: &Options, out: &Path) -> Result<Built, Failure> {
+        let tool = |name: &str, default: &str| std::env::var_os(name).unwrap_or_else(|| default.into());
+        let tools = Toolchain { compiler: tool("ATTOLANG_LLVMC", "oreslang-llvmc"), clang: tool("CLANG", "clang") };
+        let old = options.0.get("--upgrade-from").map(Path::new);
+        build(Path::new(options.need("--source")?), out, old, &tools).map_err(Failure::NoAction)
+    }
+
+    fn built_reply(built: &Built) -> Reply {
+        let line = |key: &str, value: String| (key.to_string(), value);
+        let fields = vec![
+            line("image", built.image.display().to_string()),
+            line("sha256", built.sha256.clone()),
+            line("manifest", built.manifest.display().to_string()),
+        ];
+        Reply { code: 0, status: "OK".into(), fields }
+    }
+
     fn run(args: &[String]) -> Result<Reply, Failure> {
         let (verb, rest) = args.split_first().ok_or_else(|| Failure::NoAction("no command".into()))?;
         let options = Options::parse(verb, rest).map_err(Failure::NoAction)?;
+        let out = options.0.get("--out").map(PathBuf::from);
+        if verb == "build" {
+            return Ok(built_reply(&build_source(&options, &out.unwrap_or_else(|| ".".into()))?));
+        }
+        let from_source = options.0.contains_key("--source");
+        if !from_source && (out.is_some() || options.0.contains_key("--upgrade-from")) {
+            return Err(Failure::NoAction("--out and --upgrade-from need --source".into()));
+        }
         let change = match verb.as_str() {
+            "stage" if from_source => {
+                if options.0.contains_key("--image") || options.0.contains_key("--sha256") {
+                    return Err(Failure::NoAction("give --source, or --image with --sha256".into()));
+                }
+                None
+            }
             "stage" => {
                 let sha256 = options.need("--sha256")?.to_ascii_lowercase();
                 if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -274,7 +339,29 @@ mod unix {
         if sockets.is_empty() {
             sockets.push(std::env::var("ATTO_DEPLOY_SOCKET").map_err(|_| Failure::NoAction("--socket is required".into()))?);
         }
+        if verb == "canary" && sockets.len() > 1 {
+            return Err(Failure::NoAction("an automatic canary takes one --socket".into()));
+        }
         let clients: Vec<_> = sockets.iter().map(|s| (s.as_str(), Client::new(s, Duration::from_secs(timeout)))).collect();
+        // Kept until the process has loaded its own copy.
+        let mut scratch = None;
+        let mut change = change;
+        if from_source {
+            options.need("--cohort")?;
+            let out = match out {
+                Some(out) => out,
+                None => scratch.insert(Scratch::new()?).0.clone(),
+            };
+            let built = build_source(&options, &out)?;
+            eprintln!("built {}", built.sha256);
+            let stage = Change::Stage { sha256: built.sha256, image: built.image };
+            if verb == "canary" {
+                one(&clients[0].1, "stage", &options, Some(&stage))?;
+                eprintln!("staged; if the canary does not start, `abort` drops the new version");
+            } else {
+                change = Some(stage);
+            }
+        }
         if let [(_, client)] = &clients[..] {
             return one(client, verb, &options, change.as_ref());
         }

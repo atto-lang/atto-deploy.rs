@@ -4,8 +4,10 @@
 
 | Command | Effect |
 |---|---|
+| `build --source FILE` | Compile an `.atto` actor; print the image, its digest and the manifest of its state layout |
 | `inspect` | Show each cohort: epoch, traffic share, members, current and staged image |
 | `stage --cohort C --image FILE --sha256 HEX` | Load a new version next to the current one, without traffic |
+| `stage --cohort C --source FILE` | Build the version first, then load it |
 | `traffic --cohort C --percent N` | Run the new version for N percent of the cohort's actors (0 to 100, up to two decimals) |
 | `canary --cohort C --steps LIST --samples N --step-timeout SECS` | Let the process raise the traffic by itself, then promote the new version or roll it back |
 | `rollback --cohort C` | Same as `traffic --percent 0`; also stops a running canary |
@@ -16,6 +18,21 @@
 All take `--socket PATH` (or `ATTO_DEPLOY_SOCKET`) and `--timeout SECS`. Changes also take `--epoch N`, which refuses the change if someone else has changed the routing since epoch N.
 
 Exit status: 0 done; 1 refused by the process; 2 bad arguments or process unreachable, nothing changed; 3 no reply, so the change may have run. In case 3 use `receipt` with the operation ID printed on stderr. With several processes there is also 4: some have the change and some do not.
+
+## From source
+
+```sh
+export ATTOLANG_LLVMC=/opt/atto/bin/oreslang-llvmc CLANG=clang-21
+atto-deploy canary --cohort pricing --source pricing.atto --steps 1,10,50,100 --samples 500 --step-timeout 120
+```
+
+`build`, `stage` and `canary` take `--source`. The actor is compiled for this machine with `$ATTOLANG_LLVMC` (default `oreslang-llvmc`) and `$CLANG` (default `clang`), which must be able to read that compiler's LLVM IR. The same source and tools give the same digest.
+
+- `--out DIR` keeps the image and its manifest. Without it, `stage` and `canary` remove them once the process has loaded its copy. Keep them if you may want to go back to this version later.
+- `--upgrade-from MANIFEST` names the manifest of the version in use. The compiler then refuses a version whose state layout cannot take over from it. Without it the process makes that check when the version is staged.
+- If anything fails to build, nothing is sent to a process.
+
+Images are not signed. The digest shows that the process loaded what was built here, not who built it.
 
 ## Automatic canary
 
