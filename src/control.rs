@@ -1,10 +1,12 @@
 //! One request per connection over a Unix socket, with safe resending.
 
+use crate::ssh::{self, Session};
 use std::fmt;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const PROTOCOL: &str = "atto-deploy-control/1";
@@ -112,9 +114,11 @@ pub enum Change {
 }
 
 impl Change {
-    fn line(&self, cohort: &str, id: OperationId, epoch: u64) -> Result<String, Error> {
+    /// `uploaded` is where the process finds the image, if not at its own path.
+    fn line(&self, cohort: &str, id: OperationId, epoch: u64, uploaded: Option<&Path>) -> Result<String, Error> {
         let (verb, rest) = match self {
             Self::Stage { sha256, image } => {
+                let image = uploaded.unwrap_or(image);
                 let image = image.to_str().ok_or_else(|| Error::NotSent("the image path is not UTF-8".into()))?;
                 ("stage", format!("\t{sha256}\t{image}"))
             }
@@ -132,14 +136,49 @@ impl Change {
     }
 }
 
+/// The other machine of a client. Logged in at the first request, and again if
+/// the connection was lost.
+struct Remote {
+    host: String,
+    path: String,
+    session: Mutex<Option<Arc<Session>>>,
+}
+
 pub struct Client {
     socket: PathBuf,
+    remote: Option<Remote>,
     timeout: Duration,
 }
 
 impl Client {
     pub fn new(socket: impl AsRef<Path>, timeout: Duration) -> Self {
-        Self { socket: socket.as_ref().to_path_buf(), timeout }
+        Self { socket: socket.as_ref().to_path_buf(), remote: None, timeout }
+    }
+
+    /// `target` is a socket on this machine, or `HOST:/path` on another.
+    pub fn to(target: &str, timeout: Duration) -> Self {
+        let remote = ssh::split(target).map(|(host, path)| Remote {
+            host: host.to_string(),
+            path: path.to_string(),
+            session: Mutex::new(None),
+        });
+        Self { remote, ..Self::new(target, timeout) }
+    }
+
+    fn session(&self) -> Result<Option<Arc<Session>>, Error> {
+        let Some(remote) = &self.remote else { return Ok(None) };
+        let mut current = remote.session.lock().unwrap();
+        if !current.as_ref().is_some_and(|s| s.alive()) {
+            *current = None;
+            let opened = Session::open(&remote.host, &remote.path, self.timeout);
+            *current = Some(Arc::new(opened.map_err(|m| Error::NotSent(format!("{}: {m}", remote.host)))?));
+        }
+        Ok(current.clone())
+    }
+
+    /// `uname -sm` of the other machine, or `None` for a process on this one.
+    pub fn platform(&self) -> Result<Option<String>, Error> {
+        Ok(self.session()?.map(|s| s.platform.clone()))
     }
 
     fn call(&self, request: &str) -> Result<Reply, Error> {
@@ -149,7 +188,11 @@ impl Client {
             return Err(Error::NotSent("an argument is too long or contains a tab, newline or NUL".into()));
         }
         let not_sent = |e: std::io::Error| Error::NotSent(format!("{}: {e}", self.socket.display()));
-        let mut stream = UnixStream::connect(&self.socket).map_err(not_sent)?;
+        let session = self.session()?;
+        let socket = session.map_or_else(|| self.socket.clone(), |s| s.socket());
+        // Through ssh this succeeds even if nobody listens at the other end. The
+        // missing reply then counts as "may have run", which is the safe side.
+        let mut stream = UnixStream::connect(socket).map_err(not_sent)?;
         stream.set_read_timeout(Some(self.timeout)).map_err(not_sent)?;
         stream.set_write_timeout(Some(self.timeout)).map_err(not_sent)?;
         // From here on the process may have read the request.
@@ -191,7 +234,13 @@ impl Client {
         change: &Change,
         resends: u32,
     ) -> Result<Reply, Error> {
-        let line = change.line(cohort, id, epoch)?;
+        // Held until the end: the uploaded file goes away with its session.
+        let session = self.session()?;
+        let uploaded = match (&session, change) {
+            (Some(s), Change::Stage { image, .. }) => Some(s.upload(image).map_err(Error::NotSent)?),
+            _ => None,
+        };
+        let line = change.line(cohort, id, epoch, uploaded.as_deref())?;
         let mut maybe_ran = None;
         for _ in 0..=resends {
             match self.call(&line) {
@@ -271,8 +320,8 @@ mod tests {
     #[test]
     fn canary_requests_match_the_wire_format() {
         let start = Change::Canary { steps_bps: vec![100, 10_000], samples: 20, step_ms: 60_000, failures: 0 };
-        assert_eq!(start.line("c", ID, 7).unwrap(), "canary-start\tc\t9\t4\t7\t100,10000\t20,60000,0");
-        assert_eq!(Change::CancelCanary.line("c", ID, 7).unwrap(), "canary-cancel\tc\t9\t4");
+        assert_eq!(start.line("c", ID, 7, None).unwrap(), "canary-start\tc\t9\t4\t7\t100,10000\t20,60000,0");
+        assert_eq!(Change::CancelCanary.line("c", ID, 7, None).unwrap(), "canary-cancel\tc\t9\t4");
     }
 
     #[test]

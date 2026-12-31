@@ -34,7 +34,10 @@ Usage:
 
 Options:
   --socket PATH    control socket of the process (default: $ATTO_DEPLOY_SOCKET).
-                   Repeat it to change several processes on this machine
+                   Repeat it to change several processes
+  --socket HOST:/PATH   the same on another machine, through ssh (or the program
+                   in $ATTO_DEPLOY_SSH). Log in as the user that runs the process,
+                   with a key: ssh is not allowed to ask for a password
   --source FILE    build this .atto file. Needs the LLVM compiler ($ATTOLANG_LLVMC,
                    default: oreslang-llvmc) and a clang that reads its output
                    ($CLANG, default: clang)
@@ -52,7 +55,7 @@ Options:
   --failures N     failures allowed over the whole canary (default: 0)
   --wait SECS      stop waiting after this long; the canary goes on (0: do not
                    wait. Default: wait for the result)
-  --timeout SECS   wait this long for each reply (default: 30)
+  --timeout SECS   wait this long for each login and each reply (default: 30)
 
 Output is one key<TAB>value per line.
 
@@ -342,12 +345,13 @@ mod unix {
         if verb == "canary" && sockets.len() > 1 {
             return Err(Failure::NoAction("an automatic canary takes one --socket".into()));
         }
-        let clients: Vec<_> = sockets.iter().map(|s| (s.as_str(), Client::new(s, Duration::from_secs(timeout)))).collect();
+        let clients: Vec<_> = sockets.iter().map(|s| (s.as_str(), Client::to(s, Duration::from_secs(timeout)))).collect();
         // Kept until the process has loaded its own copy.
         let mut scratch = None;
         let mut change = change;
         if from_source {
             options.need("--cohort")?;
+            same_platform(&clients)?;
             let out = match out {
                 Some(out) => out,
                 None => scratch.insert(Scratch::new()?).0.clone(),
@@ -375,6 +379,29 @@ mod unix {
             return Err(Failure::NoAction("--epoch belongs to one process, so it takes one --socket".into()));
         }
         several(&clients, options.need("--cohort")?, &change)
+    }
+
+    /// The compiler builds for this machine only.
+    fn same_platform(clients: &Clients) -> Result<(), Failure> {
+        let here = std::process::Command::new("uname").arg("-sm").output();
+        let here = here.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        for ((socket, _), there) in clients.iter().zip(at_once(clients, Client::platform)) {
+            if let Some(there) = there?.filter(|there| *there != here) {
+                return Err(Failure::NoAction(format!(
+                    "{socket} runs on {there} and this machine is {here}; build the version on {there} and use --image"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Ask all processes at once; the answers keep their order.
+    fn at_once<T: Send>(clients: &Clients, ask: impl Fn(&Client) -> T + Sync) -> Vec<T> {
+        std::thread::scope(|scope| {
+            let ask = &ask;
+            let running: Vec<_> = clients.iter().map(|(_, client)| scope.spawn(move || ask(client))).collect();
+            running.into_iter().map(|r| r.join().expect("a request thread panicked")).collect()
+        })
     }
 
     fn one(client: &Client, verb: &str, options: &Options, change: Option<&Change>) -> Result<Reply, Failure> {
@@ -472,9 +499,9 @@ mod unix {
 
     fn inspect_all(clients: &Clients) -> Result<Reply, Failure> {
         let mut missing = false;
-        for (socket, client) in clients {
+        for ((socket, _), answer) in clients.iter().zip(at_once(clients, Client::inspect)) {
             println!("process\t{socket}");
-            match client.inspect() {
+            match answer {
                 Ok(reply) => print(&reply),
                 Err(e) => {
                     println!("outcome\tunreachable");
@@ -515,24 +542,18 @@ mod unix {
     fn several(clients: &Clients, cohort: &str, change: &Change) -> Result<Reply, Failure> {
         let results = if is_rollback(change) {
             // At once, so that a process that hangs delays only itself.
-            std::thread::scope(|scope| {
-                let run = |client| {
-                    scope.spawn(move || {
-                        let seen = view(client, cohort)?;
-                        match plan(change, std::slice::from_ref(&seen)).map_err(Failure::NoAction)?[0] {
-                            Step::Already => Ok(None),
-                            Step::Run if seen.canary => apply(client, cohort, seen.epoch, &Change::CancelCanary).map(Some),
-                            Step::Run => apply(client, cohort, seen.epoch, change).map(Some),
-                        }
-                    })
-                };
-                let running: Vec<_> = clients.iter().map(|(_, client)| run(client)).collect();
-                running.into_iter().map(|r| r.join().expect("a rollback thread panicked")).collect::<Vec<_>>()
+            at_once(clients, |client| {
+                let seen = view(client, cohort)?;
+                match plan(change, std::slice::from_ref(&seen)).map_err(Failure::NoAction)?[0] {
+                    Step::Already => Ok(None),
+                    Step::Run if seen.canary => apply(client, cohort, seen.epoch, &Change::CancelCanary).map(Some),
+                    Step::Run => apply(client, cohort, seen.epoch, change).map(Some),
+                }
             })
         } else {
             let mut views = Vec::new();
-            for (socket, client) in clients {
-                views.push(view(client, cohort).map_err(|e| match e {
+            for ((socket, _), seen) in clients.iter().zip(at_once(clients, |client| view(client, cohort))) {
+                views.push(seen.map_err(|e| match e {
                     Failure::NoAction(m) => Failure::NoAction(format!("{socket}: {m}")),
                     other => other,
                 })?);

@@ -109,3 +109,65 @@ fn build_names_files_by_digest_and_leaves_nothing_after_a_failure() {
     assert_eq!(files(), [format!("pricing-{}.manifest", &sha[..12]), format!("pricing-{}.so", &sha[..12])]);
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// A stand-in for ssh that links the "forwarded" socket and runs the remote
+/// command here. The real one runs in atto-source.llvm's gate, where both ends
+/// share a file system, so only this test sees which path the process is given.
+#[cfg(unix)]
+#[test]
+fn a_process_on_another_machine_loads_the_uploaded_copy() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    use std::{fs, path::Path};
+    let dir = std::path::PathBuf::from(format!("/tmp/atto-far-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let (socket, image, ssh) = (dir.join("ctl"), dir.join("v2.so"), dir.join("ssh"));
+    // Longer than a pipe holds, with bytes that a shell would mangle.
+    let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(&image, &bytes).unwrap();
+    let script = r#"#!/bin/sh
+while [ "$1" != -L ]; do shift; done
+ln -s "${2#*:}" "${2%%:*}"
+[ "$3 $4" = "-- web1" ] || exit 9
+echo "Welcome to web1"
+exec sh -c "$5"
+"#;
+    fs::write(&ssh, script).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let listener = UnixListener::bind(&socket).unwrap();
+    let process = std::thread::spawn(move || {
+        let mut loaded = None;
+        while loaded.is_none() {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+            let fields: Vec<&str> = line.trim_end().split('\t').collect();
+            let reply = match fields[1] {
+                "inspect" => "cohort\tc\nepoch\t4\n",
+                "issue" => "operation\t9:1\n",
+                "stage" => {
+                    let mode = fs::metadata(fields[7]).unwrap().permissions().mode() & 0o777;
+                    loaded = Some((fields[7].to_string(), mode, fs::read(fields[7]).unwrap()));
+                    "ran\t1\n"
+                }
+                other => panic!("{other}"),
+            };
+            write!(stream, "atto-deploy-control/1\t0\tOK\n{reply}end\n").unwrap();
+        }
+        loaded.unwrap()
+    });
+    let out = Command::new(env!("CARGO_BIN_EXE_atto-deploy"))
+        .args(["stage", "--cohort", "c", "--sha256", &"0".repeat(64), "--image", image.to_str().unwrap()])
+        .args(["--socket", &format!("web1:{}", socket.display())])
+        .env("ATTO_DEPLOY_SSH", &ssh)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let (path, mode, copy) = process.join().unwrap();
+    assert_ne!(Path::new(&path), image);
+    assert!(copy == bytes, "the copy differs");
+    assert_eq!(mode, 0o600);
+    assert!(!Path::new(&path).parent().unwrap().exists(), "{path} was left behind");
+    fs::remove_dir_all(dir).unwrap();
+}

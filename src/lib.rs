@@ -1,4 +1,5 @@
-//! Client for the local deployment endpoint of a running Atto process.
+//! Client for the deployment endpoint of a running Atto process, on this machine
+//! or, through SSH, on another.
 //!
 //! The process applies every change; this crate only sends requests. The wire
 //! format is specified in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`.
@@ -12,3 +13,5 @@ pub mod build;
 pub mod control;
 #[cfg(unix)]
 pub mod fleet;
+#[cfg(unix)]
+pub mod ssh;
