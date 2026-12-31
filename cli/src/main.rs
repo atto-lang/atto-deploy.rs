@@ -60,6 +60,7 @@ mod unix {
     use std::time::Duration;
 
     const RESENDS: u32 = 3;
+    const VERBS: [&str; 7] = ["inspect", "stage", "traffic", "rollback", "promote", "abort", "receipt"];
 
     enum Failure {
         /// Bad arguments or an unreachable process: nothing changed.
@@ -82,6 +83,11 @@ mod unix {
         };
         match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             ["--help" | "-h"] => {
+                println!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            // `atto deploy stage --help` arrives here as `stage --help`.
+            [verb, "--help" | "-h"] if VERBS.contains(&verb) => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
             }
