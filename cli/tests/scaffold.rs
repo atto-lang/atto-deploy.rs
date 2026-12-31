@@ -1,21 +1,40 @@
-use std::process::Command;
+use std::process::{Command, Output};
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_atto-deploy")).args(args).env_remove("ATTO_DEPLOY_SOCKET").output().unwrap()
+}
 
 #[test]
-fn unsupported_operations_fail_closed() {
-    for args in [vec![], vec!["plan"], vec!["apply"], vec!["unknown"], vec!["--help", "apply"]] {
-        let out = Command::new(env!("CARGO_BIN_EXE_atto-deploy")).args(args).output().unwrap();
-        assert_eq!(out.status.code(), Some(2));
-        assert!(out.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("no action taken"));
+fn bad_requests_fail_closed() {
+    let sha = "0".repeat(64);
+    for args in [
+        &[][..],
+        &["plan"],
+        &["apply"],
+        &["--help", "apply"],
+        &["inspect"],
+        &["promote", "--socket", "/nonexistent/s"],
+        &["promote", "--socket", "/nonexistent/s", "--cohort", "c"],
+        &["promote", "--socket", "/nonexistent/s", "--cohort", "c", "--percent", "5"],
+        &["promote", "--socket", "/nonexistent/s", "--cohort", "c", "--cohort", "d"],
+        &["traffic", "--socket", "/nonexistent/s", "--cohort", "c", "--percent", "101"],
+        &["stage", "--socket", "/nonexistent/s", "--cohort", "c", "--image", "/bin/sh"],
+        &["stage", "--socket", "/nonexistent/s", "--cohort", "c", "--image", "/bin/sh", "--sha256", "12"],
+        &["stage", "--socket", "/nonexistent/s", "--cohort", "c", "--image", "/nonexistent/i", "--sha256", &sha],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no action taken"), "{args:?}");
     }
 }
 
 #[test]
 fn help_and_version_are_explicit() {
-    let help = Command::new(env!("CARGO_BIN_EXE_atto-deploy")).arg("--help").output().unwrap();
+    let help = run(&["--help"]);
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("unavailable"));
-    let version = Command::new(env!("CARGO_BIN_EXE_atto-deploy")).arg("--version").output().unwrap();
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Exit status"));
+    let version = run(&["--version"]);
     assert!(version.status.success());
     assert_eq!(String::from_utf8_lossy(&version.stdout).trim(), concat!("atto-deploy ", env!("CARGO_PKG_VERSION")));
 }

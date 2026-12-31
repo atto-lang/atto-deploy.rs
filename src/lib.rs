@@ -1,5 +1,10 @@
-//! Reserved Rust deployment core. The current planning reference remains in the
-//! existing JavaScript modules; no Rust planner or apply authority is claimed.
+//! Client for the local deployment endpoint of a running Atto process.
+//!
+//! The process applies every change; this crate only sends requests. The wire
+//! format is specified in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`.
 
 /// Rust deployment planning is not implemented yet.
 pub const RUST_PLANNER_AVAILABLE: bool = false;
+
+#[cfg(unix)]
+pub mod control;

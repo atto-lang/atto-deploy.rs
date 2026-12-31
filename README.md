@@ -12,11 +12,11 @@ Dependency-aware deployment planning for `atto deploy`. Integrate the existing w
 
 Normative language semantics: [atto-spec](https://github.com/atto-lang/atto-spec), including [Theater](https://github.com/atto-lang/atto-spec/blob/main/architecture/atto-theater-v1.md), [workspace deployment](https://github.com/atto-lang/atto-spec/blob/main/architecture/theater-workspace-deployment-v1.md) and [actor upgrades](https://github.com/atto-lang/atto-spec/blob/main/architecture/actor-deployment-api-v1.md). Follow [organization governance](https://github.com/atto-lang/.github/blob/main/AGENTS.md).
 
-Status: initial repository scope only; no compiler, provider or production deployment support claimed.
+Status: `atto-deploy` can stage, ramp, promote and roll back actor code in one running LLVM-backend process ([command reference](docs/CLI_REFERENCE.md)). Rollout over several processes, planning in Rust and provider support are not implemented, and no production support is claimed.
 
 ## Repository interfaces
 
-`src/` retains the existing JavaScript reference and contains a reserved Rust library; `cli/` is a compilable Rust scaffold that refuses deployment operations. `tests/` contains the existing reference tests (moved from `test/`); CLI scaffold tests live in `cli/tests/`. `mcp/`, `agent/`, `web/`, `proto/`, and `formal/` are reserved interface boundaries, not implementations. The root CLI descriptor uses the current packaging shape and is not release-qualified. The MCP descriptor is a draft inventory only. Existing reference commands and donor pins remain authoritative for preview experiments. No production apply capability is added.
+`src/` retains the existing JavaScript reference and contains the Rust client for a process's control socket (`control.rs`); `cli/` is the `atto-deploy` command. `tests/` contains the existing reference tests (moved from `test/`); CLI scaffold tests live in `cli/tests/`. `mcp/`, `agent/`, `web/`, `proto/`, and `formal/` are reserved interface boundaries, not implementations. The root CLI descriptor uses the current packaging shape and is not release-qualified. The MCP descriptor is a draft inventory only. Existing reference commands and donor pins remain authoritative for preview experiments.
 
 ## CLI contract
 
