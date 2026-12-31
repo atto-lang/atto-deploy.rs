@@ -8,3 +8,5 @@ pub const RUST_PLANNER_AVAILABLE: bool = false;
 
 #[cfg(unix)]
 pub mod control;
+#[cfg(unix)]
+pub mod fleet;
