@@ -33,6 +33,8 @@ fn bad_requests_fail_closed() {
         &["canary", "--cohort", "c", "--steps", "10,100", "--samples", "0", "--step-timeout", "9"],
         &["canary", "--cohort", "c", "--steps", "10,100", "--samples", "5", "--step-timeout", "9", "--socket", "/a", "--socket", "/b"],
         &["stage", "--socket", "/nonexistent/s", "--cohort", "c", "--image", "/bin/sh", "--sha256", "12"],
+        &["changed", "--source", "/nonexistent.atto"],
+        &["changed", "--from", "/nonexistent.atto", "--source", "/nonexistent.atto", "--socket", "/s"],
         &["keygen", "--out", "/nonexistent/k", "--name", "ann"],
         &["keygen", "--out", "/nonexistent/k", "--name", "two words"],
         &["sign", "--key", "/nonexistent/k", "--cohort", "c", "--sha256", &sha],
@@ -61,7 +63,7 @@ fn help_and_version_are_explicit() {
     let help = run(&["--help"]);
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("Exit status"));
-    for verb in ["build", "inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt", "keygen", "sign"] {
+    for verb in ["build", "changed", "inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt", "keygen", "sign"] {
         let out = run(&[verb, "--help"]);
         assert!(out.status.success(), "{verb}");
         assert_eq!(out.stdout, help.stdout, "{verb}");

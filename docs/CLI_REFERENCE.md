@@ -5,6 +5,7 @@
 | Command | Effect |
 |---|---|
 | `build --source FILE` | Compile an `.atto` actor; print the image, its digest and the manifest of its state layout |
+| `changed --from FILE --source FILE` | Print [which actor types differ](#which-actors-changed) between two versions of a program |
 | `inspect` | Show each cohort: epoch, traffic share, members, current and staged image |
 | `stage --cohort C --image FILE --sha256 HEX` | Load a new version next to the current one, without traffic |
 | `stage --cohort C --source FILE` | Build the version first, then load it |
@@ -50,6 +51,31 @@ atto-deploy stage --cohort Worker --source crew.atto --compiler atto-llvm
 - The process must be linked with `ATTO_ACTOR_UPGRADE=1` and started with `--actor-control-socket`. Without `--compiler` the image is for a contained actor, and such a process refuses it.
 
 The digest shows that the process loaded what was built here, not who allowed it. For that, [sign the image](#signed-images).
+
+### Which actors changed
+
+`changed` compares two versions of a program with general actors, and talks to no process:
+
+```sh
+git worktree add ../running 3e0b7a1     # the commit that the processes run
+atto-deploy changed --from ../running/shop.atto --source shop.atto
+```
+
+```text
+status	OK
+changed	Cart
+unchanged	Stock
+added	Refund
+main	unchanged
+```
+
+Each `changed` type is a cohort to `stage`.
+
+- It compiles both with `$ATTO_LLVM` and compares everything that a type's code can reach: its own functions, shared ones, constants, state and messages. So a change in a shared function names every type that uses it. Comments, unused functions and names of functions do not count.
+- `main` is the code outside the actors. A running process keeps the old one, so if it changed you also need an ordinary release. `added` types need one too, if `main` is to start them.
+- **When in doubt it says `changed`.** If `main` grows, usually all types are named, because the compiler sizes their memory for the whole program. A new type in front of others also counts for those that start actors. What the tool cannot read is an error (exit status 2).
+- It answers for Cranelift programs too, if `atto-llvm` can compile them.
+- It does not know what a process runs, only what you give it as `--from`. It also does not say in which order to deploy types that send each other new messages.
 
 ### Tenants
 
