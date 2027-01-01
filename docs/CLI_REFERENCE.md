@@ -156,8 +156,21 @@ atto-deploy stage --cohort pricing --image pricing.so --sha256 "$HEX" \
 - **Lost connections.** The command logs in again and sends the same request under the same ID, so the change still runs at most once.
 - **`rollback`** does not wait for a machine that is gone before it changes the others.
 
+## Programs of other compilers
 
-Limits: you list the machines yourself, native programs of the LLVM and Cranelift compilers only, and Unix only. A promoted version survives a restart only if the process has a store; `inspect` shows `after_restart`, and `promote` prints a warning on stderr (exit status still 0) when a restart would run something else. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
+Java and .NET programs have the same control socket, and the commands above work for them, with these differences:
+
+| | .NET | Java |
+|---|---|---|
+| Ordinary actors | Yes | Groups that a host program in Java creates |
+| HTTP actors | Yes | Yes |
+| Saved actors | Yes, also in NativeAOT programs | Yes |
+| `--source` | No, build the image first | No, build the image first |
+| `--key-argument` | Yes, for ordinary actors | No |
+
+Except for saved actors, .NET images need the JIT. How a program opens the socket: atto-source.net `docs/GENERAL_ACTOR_UPGRADE_V1.md` and `docs/DURABLE_KEYED_ACTORS_V1.md`, and atto-source.java #4230, #4245 and #4217.
+
+Limits: you list the machines yourself, and Unix only. A promoted version survives a restart only if the process has a store; `inspect` shows `after_restart`, and `promote` prints a warning on stderr (exit status still 0) when a restart would run something else. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
 
 Current [launcher](https://github.com/atto-lang/atto-cli) route: `atto deploy plan INPUT.json` or `atto deploy plan --live INPUT.json`. The former delegates advisory planning to the topology extension; the latter reads an exact target/candidate descriptor and requests current inventory via the read-only planning API. ATTO_TOPOLOGY_CLI selects the extension; live mode uses ATTO_CONTROL_URL and ATTO_CONTROL_TOKEN. Neither is an apply operation. See [topology planner #38](https://github.com/atto-lang/atto-deploy-stack.rs/pull/38).
 
