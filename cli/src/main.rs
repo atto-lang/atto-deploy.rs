@@ -1,9 +1,9 @@
-//! `atto-deploy`: change the code of live actors in running Atto processes.
+//! `atto-deploy`: change the code of live actors and tenants in running Atto processes.
 
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-atto-deploy: change the code of live actors in running Atto processes
+atto-deploy: change the code of live actors and tenants in running Atto processes
 
 Usage:
   atto-deploy build    --source FILE [--compiler NAME] [--out DIR]
@@ -80,8 +80,8 @@ Output is one key<TAB>value per line.
 
 Exit status:
   0  done
-  1  the process refused; the reason is on the first line. For canary also:
-     the new version was not promoted
+  1  the process refused; the first line says how, and a `reason` line, if
+     there is one, why. For canary also: the new version was not promoted
   2  bad arguments, or the process could not be reached; nothing changed
   3  no reply: the change may have run. Use `receipt` with the printed ID
   4  several processes: some have the change and some do not
@@ -105,6 +105,12 @@ Services:
   does not wait for a machine that cannot be asked, and then ends with status 4.
   `inspect` shows the others and ends with status 2.
   Processes are found in $ATTO_DEPLOY_DIR, or /tmp/atto-deploy-UID without it.
+
+Tenants:
+  A process that runs tenants in VMs can offer the program that they run as a
+  cohort. `inspect` then says `member_kind tenant`. A tenant switches as a whole,
+  and --percent and --steps count tenants. Use --image with the lowered library;
+  --source and --key-argument are not for tenants.
 
 Planning is separate: see `atto deploy plan` in the atto launcher.";
 
@@ -179,7 +185,7 @@ mod unix {
             }
             Err(Failure::Refused(reply)) => {
                 print(&reply);
-                eprintln!("refused: {}", reply.status);
+                eprintln!("refused: {}", refusal(&reply));
                 ExitCode::from(1)
             }
             Err(Failure::NoAction(m)) => {
@@ -709,10 +715,17 @@ mod unix {
         }))
     }
 
+    fn refusal(reply: &Reply) -> String {
+        match reply.get("reason") {
+            Some(why) => format!("{} ({why})", reply.status),
+            None => reply.status.clone(),
+        }
+    }
+
     fn say(e: &Failure) -> String {
         match e {
             Failure::NoAction(m) | Failure::Unknown(m) => m.clone(),
-            Failure::Refused(reply) => reply.status.clone(),
+            Failure::Refused(reply) => refusal(reply),
             Failure::Several(_) => unreachable!("one process gives one result"),
         }
     }
@@ -794,7 +807,8 @@ mod unix {
             let fields = reply.cohort(cohort).ok_or_else(|| lost("the cohort is gone"))?.to_vec();
             let reply = Reply { fields, ..reply };
             let get = |key| reply.get(key).unwrap_or("?");
-            let now = format!("step {}, {} of {} actors", get("canary_step"), get("on_candidate"), get("members"));
+            let members = reply.get("member_kind").unwrap_or("actor");
+            let now = format!("step {}, {} of {} {members}s", get("canary_step"), get("on_candidate"), get("members"));
             match reply.get("canary") {
                 Some("running" | "rolling-back") if now != shown => {
                     eprintln!("{now}");
