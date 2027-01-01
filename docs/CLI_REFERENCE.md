@@ -1,6 +1,6 @@
 # Deploy CLI reference
 
-`atto-deploy` changes the code of live actors in running Atto processes, through each process's control socket. Run `atto-deploy --help` for the full text.
+`atto-deploy` changes the code of live actors and tenants in running Atto processes, through each process's control socket. Run `atto-deploy --help` for the full text.
 
 | Command | Effect |
 |---|---|
@@ -48,6 +48,16 @@ atto-deploy stage --cohort Worker --source crew.atto --compiler atto-llvm
 - The process must be linked with `ATTO_ACTOR_UPGRADE=1` and started with `--actor-control-socket`. Without `--compiler` the image is for a contained actor, and such a process refuses it.
 
 Images are not signed. The digest shows that the process loaded what was built here, not who built it.
+
+### Tenants
+
+A process that runs tenants in VMs (`libtenantvm`) can offer the program that they run as a cohort. `inspect` then says `member_kind tenant`.
+
+- `--percent` and `--steps` count tenants. A tenant switches as a whole and keeps its state.
+- Use `--image` with a library from `atto-lower-guest`. `--source` and `--key-argument` are not for tenants.
+- A tenant that is in the middle of a turn switches when that ends. `on_candidate` counts those that have. Until all have, `promote` is refused.
+
+What has to fit, and how a host offers a program: atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`, "Tenants".
 
 ## All actors of a customer together
 
