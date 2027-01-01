@@ -33,6 +33,14 @@ fn bad_requests_fail_closed() {
         &["canary", "--cohort", "c", "--steps", "10,100", "--samples", "0", "--step-timeout", "9"],
         &["canary", "--cohort", "c", "--steps", "10,100", "--samples", "5", "--step-timeout", "9", "--socket", "/a", "--socket", "/b"],
         &["stage", "--socket", "/nonexistent/s", "--cohort", "c", "--image", "/bin/sh", "--sha256", "12"],
+        &["inspect", "--service", "Pricing"],
+        &["inspect", "--service", "../x"],
+        &["inspect", "--service", "no-such-service-in-tests"],
+        &["inspect", "--service", "a", "--socket", "/s"],
+        &["inspect", "--service", "a", "--host", "b/c"],
+        &["inspect", "--service", "a", "--host", "b", "--host", "b"],
+        &["inspect", "--socket", "/s", "--host", "b"],
+        &["inspect", "--socket", "/s", "--expect", "1"],
         &["stage", "--socket", "/nonexistent/s", "--cohort", "c", "--image", "/nonexistent/i", "--sha256", &sha],
     ] {
         let out = run(args);
@@ -291,4 +299,93 @@ exec sh -c "$5"
     assert_eq!(mode, 0o600);
     assert!(!Path::new(&path).parent().unwrap().exists(), "{path} was left behind");
     fs::remove_dir_all(dir).unwrap();
+}
+
+/// Stand-ins for the processes of a service, here and behind a stand-in for ssh.
+#[cfg(unix)]
+#[test]
+fn a_service_is_all_its_processes() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    use std::{fs, path::PathBuf};
+    let dir = PathBuf::from(format!("/tmp/atto-service-test-{}", std::process::id()));
+    let (here, ssh) = (dir.join("shop"), dir.join("ssh"));
+    fs::create_dir_all(&here).unwrap();
+    fs::create_dir(dir.join("other")).unwrap();
+    // Forwards a socket, or only runs the command. Nobody can log in to "gone".
+    let script = r#"#!/bin/sh
+while [ "$1" != -L ] && [ "$1" != -- ]; do shift; done
+if [ "$1" = -L ]; then ln -s "${2#*:}" "${2%%:*}"; shift 2; fi
+[ "$2" != gone ] || exit 255
+echo "Welcome to $2"
+exec sh -c "$3"
+"#;
+    fs::write(&ssh, script).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    // A process that moves to the share it is told. `late` appears when it does.
+    fn process(path: PathBuf, late: Option<PathBuf>) {
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let (mut bps, mut late) = ("0".to_string(), late);
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let fields: Vec<&str> = line.trim_end().split('\t').collect();
+                let body = match fields[1] {
+                    "inspect" => format!("cohort\tc\nepoch\t4\ncandidate_bps\t{bps}\nstable\thost\ncandidate\tb\n"),
+                    "issue" => "operation\t9:1\n".into(),
+                    "traffic" => {
+                        bps = fields[6].to_string();
+                        if let Some(path) = late.take() {
+                            process(path, None);
+                        }
+                        "ran\t1\n".into()
+                    }
+                    other => panic!("{other}"),
+                };
+                write!(stream, "atto-deploy-control/1\t0\tOK\n{body}end\n").unwrap();
+            }
+        });
+    }
+    process(here.join("11.sock"), None);
+    process(here.join("12.sock"), Some(here.join("13.sock")));
+    process(dir.join("other/14.sock"), None);
+    fs::write(here.join("15.sock"), "not a socket").unwrap();
+    let call = |code: i32, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_atto-deploy"))
+            .args(args)
+            .args(["--service", "shop"])
+            .env("ATTO_DEPLOY_DIR", &dir)
+            .env("ATTO_DEPLOY_SOCKET", "/nonexistent/s")
+            .env("ATTO_DEPLOY_SSH", &ssh)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?}\n{text}");
+        text
+    };
+    let traffic = |percent| ["traffic", "--cohort", "c", "--percent", percent];
+    let all = call(0, &["inspect"]);
+    assert!(all.matches("process\t").count() == 2 && !all.contains("14.sock"), "{all}");
+
+    // Too few processes: nothing is changed.
+    assert!(call(2, &[&traffic("10")[..], &["--expect", "3"]].concat()).contains("2 processes of service 'shop' found, not 3"));
+    assert!(!call(0, &["inspect", "--expect", "2"]).contains("candidate_bps\t1000"));
+
+    // One starts while the others are changed. The command says so, and the next run reaches it.
+    let late = call(4, &traffic("10"));
+    assert!(late.contains("2 of 2 processes") && late.contains("13.sock\noutcome\tnot tried"), "{late}");
+    let again = call(0, &traffic("10"));
+    assert!(again.contains("3 of 3 processes") && again.matches("outcome\talready").count() == 2, "{again}");
+
+    // On other machines. One that cannot be asked stops a change, but not a rollback.
+    let far = call(0, &["inspect", "--host", "web1"]);
+    assert!(far.contains(&format!("process\tweb1:{}/11.sock", here.display())), "{far}");
+    let gone = ["--host", "gone", "--host", "web1"];
+    assert!(call(2, &[&traffic("20")[..], &gone].concat()).contains("gone: the processes could not be listed"));
+    let back = call(4, &[&["rollback", "--cohort", "c"][..], &gone].concat());
+    assert!(back.contains("3 of 3 processes") && back.contains("not rolled back: gone"), "{back}");
+    assert_eq!(call(0, &["inspect"]).matches("candidate_bps\t0").count(), 3);
+    fs::remove_dir_all(&dir).unwrap();
 }

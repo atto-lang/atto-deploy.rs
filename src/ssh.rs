@@ -32,6 +32,27 @@ pub fn split(target: &str) -> Option<(&str, &str)> {
     (!host.is_empty() && !host.contains('/')).then_some((host, path))
 }
 
+/// The program that logs in, for the shell that starts it or to be run itself.
+fn program() -> std::ffi::OsString {
+    std::env::var_os("ATTO_DEPLOY_SSH").unwrap_or_else(|| "ssh".into())
+}
+
+fn options(command: &mut Command, timeout: Duration) {
+    command
+        // Never wait for a password. An own connection, so that it ends with us.
+        .args(["-T", "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none"])
+        .args(["-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ExitOnForwardFailure=yes"])
+        .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"])
+        .arg(format!("-oConnectTimeout={}", timeout.as_secs().max(1)));
+}
+
+/// An `ssh` that forwards nothing. The caller adds `--`, the host and a command.
+pub(crate) fn command(timeout: Duration) -> Command {
+    let mut ssh = Command::new(program());
+    options(&mut ssh, timeout);
+    ssh
+}
+
 pub struct Session {
     child: Mutex<Child>,
     pipe: Mutex<(Option<ChildStdin>, Receiver<String>)>,
@@ -53,15 +74,10 @@ impl Session {
         let mut forward = local.join("s").into_os_string();
         forward.push(":");
         forward.push(path);
-        let ssh = std::env::var_os("ATTO_DEPLOY_SSH").unwrap_or_else(|| "ssh".into());
-        let started = Command::new("/bin/sh")
-            .args(["-c", LOCAL])
-            .args([local.as_os_str(), &ssh])
-            // Never wait for a password. An own connection, so that it ends with us.
-            .args(["-T", "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none"])
-            .args(["-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ExitOnForwardFailure=yes"])
-            .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"])
-            .arg(format!("-oConnectTimeout={}", timeout.as_secs().max(1)))
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", LOCAL]).args([local.as_os_str(), &program()]);
+        options(&mut shell, timeout);
+        let started = shell
             .arg("-L")
             .arg(forward)
             .args(["--", host, REMOTE])
