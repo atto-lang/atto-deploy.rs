@@ -88,7 +88,7 @@ An actor changes after its old work has ended: the receives that have begun, wit
 - **`roll-back`**: the actor keeps its old code and all of its work. It counts as unhealthy. An actor that always has an open receive, for example one that waits for the next event in a loop, never changes this way.
 - **`cancel`**: its receives are cancelled, with their cleanup, and the old messages are lost, although their senders were told that they had arrived. Then it changes. `inspect` counts both, see below.
 
-Without the option, the process does what it was started with (`--actor-drain-policy`, and `roll-back` without that).
+Without the option, the process does what it was started with (`--actor-drain-policy`, or `SourceActorDeploy.DrainPolicy` in .NET, and `roll-back` without that).
 
 A program that was built with an older runtime, from before atto-source.llvm #2894 (2027-01-01), waits for receives only if the state fields differ.
 
@@ -198,7 +198,7 @@ Java and .NET programs have the same control socket, and the commands above work
 | Saved actors | Yes, also in NativeAOT programs | Yes |
 | `--source` | No, build the image first | No, build the image first |
 | `--key-argument` | Yes, for ordinary actors | No |
-| `--drain-policy` | No | No |
+| `--drain-policy` | Yes, for ordinary actors | No |
 
 Except for saved actors, .NET images need the JIT. How a program opens the socket: atto-source.net `docs/GENERAL_ACTOR_UPGRADE_V1.md` and `docs/DURABLE_KEYED_ACTORS_V1.md`, and atto-source.java #4230, #4245 and #4217.
 
