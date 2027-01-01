@@ -58,9 +58,10 @@ Options:
                    with --compiler: the process checks that in `stage`
   --sha256 HEX     expected digest of FILE. Take it from your build record, not
                    from FILE itself
-  --key-argument N   choose the actors that try the new version by the Nth argument
-                   of their constructor, such as a customer: actors with the same
+  --key-argument NAME|N   choose the actors that try the new version by this argument
+                   of their constructor, such as customer: actors with the same
                    value move together, in every process. It is an int or a String.
+                   `inspect` lists them as `arguments`; N is the position, from 1.
                    Without it each actor is chosen by itself. For `stage`, and
                    for `canary` with --source
   --epoch N        refuse the change unless the cohort is at routing epoch N
@@ -123,7 +124,7 @@ mod unix {
     use super::USAGE;
     use atto_deploy_core::build::{build, Built, Kind, Toolchain};
     use atto_deploy_core::control::{Change, Client, Error, OperationId, Reply};
-    use atto_deploy_core::fleet::{is_rollback, next, plan, Next, Progress, Step, View};
+    use atto_deploy_core::fleet::{argument_position, is_rollback, next, plan, Next, Progress, Step, View};
     use atto_deploy_core::service;
     use std::collections::BTreeMap;
     use std::os::unix::fs::DirBuilderExt;
@@ -288,6 +289,39 @@ mod unix {
         }
     }
 
+    /// The constructor argument that chooses the candidate's actors.
+    enum Key {
+        Position(u64),
+        Name(String),
+    }
+
+    impl Key {
+        fn read(options: &Options) -> Result<Option<Self>, Failure> {
+            let Some(given) = options.0.get("--key-argument") else { return Ok(None) };
+            if !given.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                return match options.number("--key-argument") {
+                    Ok(Some(0)) => Err(Failure::NoAction("--key-argument counts from 1".into())),
+                    Ok(position) => Ok(position.map(Self::Position)),
+                    Err(_) => Err(Failure::NoAction("--key-argument needs the name of a constructor argument, or its position".into())),
+                };
+            }
+            Ok(Some(Self::Name(given.clone())))
+        }
+
+        /// Every process must give the name the same position.
+        fn position(&self, clients: &Clients, cohort: &str) -> Result<u64, Failure> {
+            let name = match self {
+                Self::Position(n) => return Ok(*n),
+                Self::Name(name) => name,
+            };
+            let mut inventories = Vec::new();
+            for ((socket, _), reply) in clients.iter().zip(at_once(clients, |client| accept(client.inspect()?))) {
+                inventories.push(reply.inspect_err(|_| eprintln!("{socket}: cannot read the constructor arguments"))?);
+            }
+            argument_position(name, cohort, &inventories).map_err(Failure::NoAction)
+        }
+    }
+
     fn count(processes: usize) -> String {
         format!("{processes} process{}", if processes == 1 { "" } else { "es" })
     }
@@ -382,13 +416,10 @@ mod unix {
         if !from_source && ["--out", "--upgrade-from", "--compiler"].iter().any(|name| options.0.contains_key(*name)) {
             return Err(Failure::NoAction("--out, --upgrade-from and --compiler need --source".into()));
         }
-        let key_argument = match options.number("--key-argument")? {
-            Some(0) => return Err(Failure::NoAction("--key-argument counts from 1".into())),
-            Some(_) if verb == "canary" && !from_source => {
-                return Err(Failure::NoAction("the version is already staged; give --key-argument to `stage`".into()));
-            }
-            given => given.unwrap_or(0),
-        };
+        let key = Key::read(&options)?;
+        if key.is_some() && verb == "canary" && !from_source {
+            return Err(Failure::NoAction("the version is already staged; give --key-argument to `stage`".into()));
+        }
         let change = match verb.as_str() {
             "stage" if from_source => {
                 if options.0.contains_key("--image") || options.0.contains_key("--sha256") {
@@ -404,7 +435,7 @@ mod unix {
                 let image = options.need("--image")?;
                 // The process has its own working directory.
                 let image = std::fs::canonicalize(image).map_err(|e| Failure::NoAction(format!("{image}: {e}")))?;
-                Some(Change::Stage { sha256, image, key_argument })
+                Some(Change::Stage { sha256, image, key_argument: 0 }) // set below, when the processes are known
             }
             "traffic" => {
                 let bps = basis_points(options.need("--percent")?);
@@ -441,14 +472,14 @@ mod unix {
         }
         let timeout = Duration::from_secs(timeout);
         let Some(name) = options.0.get("--service") else {
-            return act(verb, &options, change, key_argument, out, options.1.clone(), timeout);
+            return act(verb, &options, change, key, out, options.1.clone(), timeout);
         };
         let (found, missed) = find_service(&options, name, timeout)?;
         if found.is_empty() || (!["rollback", "inspect"].contains(&verb.as_str()) && !missed.is_empty()) {
             return Err(Failure::NoAction(missed.join("; ")));
         }
         eprintln!("found {} of service '{name}'", count(found.len()));
-        let result = act(verb, &options, change, key_argument, out, found.clone(), timeout);
+        let result = act(verb, &options, change, key, out, found.clone(), timeout);
         for m in &missed {
             eprintln!("{}: {m}", if verb == "inspect" { "incomplete" } else { "not rolled back" });
         }
@@ -471,7 +502,7 @@ mod unix {
         verb: &str,
         options: &Options,
         change: Option<Change>,
-        key_argument: u64,
+        key: Option<Key>,
         out: Option<PathBuf>,
         mut sockets: Vec<String>,
         timeout: Duration,
@@ -491,6 +522,15 @@ mod unix {
         if let Some(Change::Canary { held, .. }) = &mut change {
             *held = fleet;
         }
+        let position = || match &key {
+            None => Ok(0),
+            Some(key) => key.position(&clients, options.need("--cohort")?),
+        };
+        // Before a build, which takes long.
+        let resolved = position()?;
+        if let Some(Change::Stage { key_argument, .. }) = &mut change {
+            *key_argument = resolved;
+        }
         if from_source {
             options.need("--cohort")?;
             same_platform(&clients)?;
@@ -500,6 +540,8 @@ mod unix {
             };
             let built = build_source(options, &out)?;
             eprintln!("built {}", built.sha256);
+            // Another version may have been promoted during the build.
+            let key_argument = position()?;
             let stage = Change::Stage { sha256: built.sha256, image: built.image, key_argument };
             if verb == "canary" {
                 if fleet {

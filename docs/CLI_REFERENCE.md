@@ -52,14 +52,16 @@ Images are not signed. The digest shows that the process loaded what was built h
 ## All actors of a customer together
 
 ```sh
-atto-deploy stage   --cohort Cart --image v2.image --sha256 "$DIGEST" --key-argument 1
+atto-deploy stage   --cohort Cart --image v2.image --sha256 "$DIGEST" --key-argument customer
 atto-deploy canary  --cohort Cart --steps 1,10,50,100 --samples 500 --step-timeout 120
 ```
 
-Normally each actor is chosen by itself. `--key-argument N` chooses by the Nth argument of the actor's constructor, counted from 1. If `Cart` is created with `init(String customer, int number)`, then `--key-argument 1` gives all carts of a customer the same version, and a percentage means customers.
+Normally each actor is chosen by itself. `--key-argument customer` chooses by the constructor argument of that name. If `Cart` is created with `init(String customer, int number)`, this gives all carts of a customer the same version, and a percentage means customers.
 
 - It belongs to `stage`, and to `canary` with `--source`. It holds until the version is promoted or dropped; `inspect` shows it as `key`.
-- The argument must be an `int` or a `String`. Otherwise the process answers `INVALID_ARGUMENT`.
+- `inspect` lists what each constructor takes, such as `arguments customer:String,number:int`. The names are those of the current version. If a process does not know the name, or has the argument at another position than the others, nothing is changed in any of them.
+- The position works too: `--key-argument 1` is the first argument. Use it if `inspect` shows no `arguments`, because the program comes from an older compiler.
+- The argument must be an `int` or a `String`.
 - Every process chooses the same customers. With several `--socket` options, all processes must have the version staged with the same key.
 - It works for programs with general actors. The process needs a runtime that knows it (`rollout_key` in `inspect`); an older one is refused before anything changes.
 
