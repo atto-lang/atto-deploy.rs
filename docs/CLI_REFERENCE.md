@@ -108,7 +108,7 @@ Deploy one step after the other, each until it is promoted and `inspect` shows `
 - **`NO_ORDER` (exit status 1):** no order is safe, and `reason` says why. Usually the code outside the actors, which a running process keeps, still sends a message that the new version does not take.
 - `added` types arrive with the type that starts them. `removed` types keep running until their actors stop.
 - It looks at every send that the code of a type can reach, whether or not it ever runs. So an order can be stricter than needed.
-- It does not look at messages that saved actors have stored. Keep receiving the old messages until none of those is left.
+- It does not cover saved (`durable`) actors. It sees neither the messages that a host program sends them, nor what they send with `self.send`, nor what is still stored. For those, keep receiving the old messages until none is left.
 - The rules are in the specification, chapter 27 section 3.5.
 
 ### Tenants
