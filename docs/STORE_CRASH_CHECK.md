@@ -2,7 +2,7 @@
 
 A program with a store runs its promoted version again after a restart. `atto-deploy-crash` (in `crash/`) checks that this
 holds whenever the process or the power fails, at every point between two operations on the store. It works with
-any program that has an `atto-deploy` endpoint. The tests of atto-source.llvm and atto-source.net use it.
+any program that has an `atto-deploy` endpoint. The tests of atto-source.llvm, atto-source.net and atto-source.java use it.
 
 ```
 cp -Rp store before
@@ -33,7 +33,7 @@ That is what POSIX promises. Most file systems keep more. A killed process leave
 
 - It replays the trace and compares the result with `after`. If the library missed an operation, the check fails with status 2.
 - `--ignore-flush N` takes the Nth flush to do nothing. The check should then fail for every flush that matters, and the
-  tests of both compilers try that with the flush of an image.
+  tests of all three compilers try that with the flush of an image.
 
 ## Limits
 
