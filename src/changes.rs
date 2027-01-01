@@ -40,6 +40,7 @@ fn digest(text: &str) -> Option<String> {
 
 impl Code {
     /// What the compiler prints: `main<TAB>DIGEST`, and `actor<TAB>NAME<TAB>DIGEST` for each type.
+    /// Lines of other kinds are left alone.
     pub fn of_source(output: &str) -> Result<Self, String> {
         let strange = |line: &str| format!("this tool cannot read the compiler's output: {}", line.chars().take(80).collect::<String>());
         let (mut main, mut actors) = (None, Vec::new());
@@ -49,7 +50,8 @@ impl Code {
                 ["actor", name, value] if !name.is_empty() && actors.iter().all(|(n, _)| n != name) => {
                     actors.push((name.to_string(), Some(digest(value).ok_or_else(|| strange(line))?)));
                 }
-                _ => return Err(strange(line)),
+                ["main" | "actor", ..] => return Err(strange(line)),
+                _ => {} // a later compiler says more
             }
         }
         if main.is_none() || actors.is_empty() {
@@ -163,8 +165,8 @@ mod tests {
     #[test]
     fn strange_compiler_output_is_an_error() {
         let (main, cart) = (format!("main\t{}\n", hex('0')), format!("actor\tCart\t{}\n", hex('a')));
-        assert!(Code::of_source(&format!("{main}{cart}")).is_ok());
-        for bad in [String::new(), main.clone(), cart.clone(), format!("{main}{main}{cart}"), format!("{main}{cart}{cart}"), format!("{main}{cart}more\n"), format!("{main}actor\tCart\tabc\n"), format!("{main}actor\t\t{}\n", hex('a'))] {
+        assert_eq!(Code::of_source(&format!("{main}{cart}")), Code::of_source(&format!("{main}sends\tCart\tLog\tint\n{cart}")));
+        for bad in [String::new(), main.clone(), cart.clone(), format!("{main}{main}{cart}"), format!("{main}{cart}{cart}"), format!("{main}{cart}actor\tLog\n"), format!("{main}actor\tCart\tabc\n"), format!("{main}actor\t\t{}\n", hex('a'))] {
             assert!(Code::of_source(&bad).is_err(), "{bad}");
         }
     }
