@@ -391,3 +391,49 @@ exec sh -c "$3"
     assert_eq!(call(0, &["inspect"]).matches("candidate_bps\t0").count(), 3);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A stand-in for a process that runs tenants: the command counts tenants
+/// and passes on why something was refused.
+#[cfg(unix)]
+#[test]
+fn a_cohort_of_tenants_is_shown_as_tenants() {
+    use std::{io::*, os::unix::net::UnixListener};
+    let path = std::env::temp_dir().join(format!("atto-deploy-tenants-test-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    std::thread::spawn(move || {
+        let mut looks = 0;
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+            let verb = line.split('\t').nth(1).unwrap().trim();
+            let (status, body) = match verb {
+                "inspect" => {
+                    looks += 1;
+                    let canary = match looks {
+                        1 => "",
+                        2 => "canary\trunning\ncanary_step\t1/2\n",
+                        _ => "canary\trolled-back\ncanary_step\t1/2\ncanary_samples\t4\ncanary_failures\t1\n",
+                    };
+                    ("0\tOK", format!("held_canary\t1\ncohort\tc\nmember_kind\ttenant\nepoch\t3\ncandidate_bps\t0\nmembers\t7\non_candidate\t2\nstable\thost\ncandidate\tb\n{canary}"))
+                }
+                "issue" => ("0\tOK", "operation\t7:1\n".into()),
+                "stage" => ("4\tBUSY", "reason\tanother version is staged\nran\t1\n".into()),
+                _ => ("0\tOK", "ran\t1\n".into()),
+            };
+            write!(stream, "atto-deploy-control/1\t{status}\n{body}end\n").unwrap();
+        }
+    });
+    let socket = path.to_str().unwrap();
+    let canary = ["canary", "--cohort", "c", "--steps", "10,100", "--samples", "5", "--step-timeout", "9", "--socket", socket];
+    let out = run(&canary);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(said.contains("step 1/2, 2 of 7 tenants"), "{said}");
+    let image = std::env::current_exe().unwrap();
+    let out = run(&["stage", "--cohort", "c", "--image", image.to_str().unwrap(), "--sha256", &"0".repeat(64), "--socket", socket]);
+    assert_eq!(out.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(said.contains("refused: BUSY (another version is staged)"), "{said}");
+    std::fs::remove_file(&path).unwrap();
+}
