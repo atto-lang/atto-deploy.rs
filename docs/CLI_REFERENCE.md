@@ -53,7 +53,16 @@ Images are not signed. The digest shows that the process loaded what was built h
 
 `atto-deploy canary --cohort C --steps 1,10,50,100 --samples 500 --step-timeout 120` starts a canary for a staged version. In each step the new version must handle `--samples` good messages before `--step-timeout` runs out. More than `--failures` failures (default 0) or a timeout rolls it back and drops it.
 
-The command shows progress on stderr and waits for the result: 0 promoted, 1 not promoted, 3 lost sight of it. The canary runs in the process and goes on without the command; `--wait SECS` stops waiting earlier and `--wait 0` does not wait. It takes one process.
+The command shows progress on stderr and waits for the result: 0 promoted, 1 not promoted, 3 lost sight of it. The canary runs in the process and goes on without the command; `--wait SECS` stops waiting earlier and `--wait 0` does not wait.
+
+Repeat `--socket` to decide once for several processes, on one machine or several:
+
+- **Steps.** All processes run the same step. It ends when each of them has handled `--samples` good messages, and the next one then starts everywhere.
+- **Failures.** One process that rolls back takes the version back from all. So do more than `--failures` failures in all processes together, and a process that stops answering.
+- **The command must keep running.** If it dies or loses its connections, every process rolls back by itself when its step runs out of time. So `--wait` is refused.
+- **Exit status.** 0 promoted in all; 1 in none; 4 in some, because a process failed while the last step was being promoted; 3 if a process does not say how it ended. Each process is listed with its outcome.
+
+The processes need a runtime that knows such canaries (`held_canary` in `inspect`). Older ones are refused before anything changes.
 
 ## Several processes
 
@@ -83,7 +92,7 @@ atto-deploy stage --cohort pricing --image pricing.so --sha256 "$HEX" \
 - **`rollback`** does not wait for a machine that is gone before it changes the others.
 
 
-Limits: you list the processes yourself, native programs of the LLVM and Cranelift compilers only, Unix only, and an automatic canary covers one process. A promoted version survives a restart only if the process has a store; `inspect` shows `after_restart`, and `promote` prints a warning on stderr (exit status still 0) when a restart would run something else. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
+Limits: you list the processes yourself, native programs of the LLVM and Cranelift compilers only, and Unix only. A promoted version survives a restart only if the process has a store; `inspect` shows `after_restart`, and `promote` prints a warning on stderr (exit status still 0) when a restart would run something else. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
 
 Current [launcher](https://github.com/atto-lang/atto-cli) route: `atto deploy plan INPUT.json` or `atto deploy plan --live INPUT.json`. The former delegates advisory planning to the topology extension; the latter reads an exact target/candidate descriptor and requests current inventory via the read-only planning API. ATTO_TOPOLOGY_CLI selects the extension; live mode uses ATTO_CONTROL_URL and ATTO_CONTROL_TOKEN. Neither is an apply operation. See [topology planner #38](https://github.com/atto-lang/atto-deploy-stack.rs/pull/38).
 

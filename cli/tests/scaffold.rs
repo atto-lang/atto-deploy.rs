@@ -166,6 +166,71 @@ fn both_compilers_build_general_actors() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// Stand-ins for two processes. Both pass the only step, and then one fails just
+/// before it is released. Real timing cannot be made to do that on purpose; what
+/// real processes do is tested in atto-source.llvm.
+#[cfg(unix)]
+#[test]
+fn a_canary_that_ends_differently_in_two_processes_is_reported() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    let dir = std::path::PathBuf::from(format!("/tmp/atto-mixed-test-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let fake = |name: &str, end: &'static str| {
+        let path = dir.join(name);
+        let listener = UnixListener::bind(&path).unwrap();
+        let (heard, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut phase, mut sequence) = ("", 0);
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let verb = line.split('\t').nth(1).unwrap().trim().to_string();
+                let body = match verb.as_str() {
+                    "inspect" => {
+                        let canary = match phase {
+                            "" => String::new(),
+                            p => format!("canary\t{p}\ncanary_step\t1/1\ncanary_samples\t5\ncanary_failures\t0\ncanary_waiting\t{}\n", u8::from(p == "running")),
+                        };
+                        format!("held_canary\t1\ncohort\tc\nepoch\t3\ncandidate_bps\t0\nstable\thost\ncandidate\tb\n{canary}")
+                    }
+                    "issue" => {
+                        sequence += 1;
+                        format!("operation\t7:{sequence}\n")
+                    }
+                    "canary-start" => {
+                        phase = "running";
+                        "ran\t1\n".into()
+                    }
+                    "canary-continue" => {
+                        phase = end;
+                        "ran\t1\n".into()
+                    }
+                    other => panic!("unexpected request {other}"),
+                };
+                if verb != "inspect" && verb != "issue" {
+                    heard.send(line).unwrap();
+                }
+                write!(stream, "atto-deploy-control/1\t0\tOK\n{body}end\n").unwrap();
+            }
+        });
+        (path, requests)
+    };
+    let (good, bad) = (fake("a", "promoted"), fake("b", "rolled-back"));
+    let (a, b) = (good.0.to_str().unwrap(), bad.0.to_str().unwrap());
+    let out = run(&["canary", "--cohort", "c", "--steps", "100", "--samples", "5", "--step-timeout", "9", "--socket", a, "--socket", b]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (said, told) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(4), "{said}{told}");
+    assert!(said.contains(&format!("process\t{a}\noutcome\tpromoted\n")) && said.contains(&format!("process\t{b}\noutcome\trolled-back\n")), "{said}");
+    assert!(told.contains("1 of 2 processes") && told.contains("different versions"), "{told}");
+    for requests in [good.1, bad.1] {
+        let heard: Vec<String> = requests.try_iter().collect();
+        assert_eq!(heard, ["atto-deploy-control/1\tcanary-start\tc\t7\t1\t3\t10000\t5,9000,0,held\n", "atto-deploy-control/1\tcanary-continue\tc\t7\t2\t3\n"]);
+    }
+}
+
 /// A stand-in for ssh that links the "forwarded" socket and runs the remote
 /// command here. The real one runs in atto-source.llvm's gate, where both ends
 /// share a file system, so only this test sees which path the process is given.

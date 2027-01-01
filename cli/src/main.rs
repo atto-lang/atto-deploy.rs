@@ -24,7 +24,8 @@ Usage:
             to two decimals)
   canary    let the process raise the traffic by itself, promote the new version
             after the last step, or roll it back. Waits for the result. With
-            --source it builds and stages the version first
+            --source it builds and stages the version first. In several
+            processes it decides once for all of them: see below
   rollback  the same as traffic --percent 0. Also stops a running canary, which
             drops the new version
   promote   make the new version the current one; needs 100 percent. Warns if
@@ -55,9 +56,11 @@ Options:
   --epoch N        refuse the change unless the cohort is at routing epoch N
                    (default: the epoch read just before the change)
   --steps LIST     percentages, rising and ending in 100, such as 1,10,50,100
-  --samples N      good messages the new version must handle in each step
+  --samples N      good messages the new version must handle in each step, in
+                   each process
   --step-timeout SECS   roll back if a step takes longer
-  --failures N     failures allowed over the whole canary (default: 0)
+  --failures N     failures allowed over the whole canary, in all processes
+                   together (default: 0)
   --wait SECS      stop waiting after this long; the canary goes on (0: do not
                    wait. Default: wait for the result)
   --timeout SECS   wait this long for each login and each reply (default: 30)
@@ -78,6 +81,11 @@ Several processes:
   again to finish: processes that already have the change are skipped.
   `rollback` is different. It goes to all of them at once, and one that fails
   does not hold up the others.
+  `canary` starts in all of them. A step ends when it has passed in every process,
+  and a failure in one takes the new version back from all. This command must
+  keep running: if it stops, every process goes back by itself when its step
+  runs out of time. Exit status 4 means that one failed while the last step was
+  being promoted, so they run different versions.
 
 Planning is separate: see `atto deploy plan` in the atto launcher.";
 
@@ -97,7 +105,7 @@ mod unix {
     use super::USAGE;
     use atto_deploy_core::build::{build, Built, Kind, Toolchain};
     use atto_deploy_core::control::{Change, Client, Error, OperationId, Reply};
-    use atto_deploy_core::fleet::{is_rollback, plan, Step, View};
+    use atto_deploy_core::fleet::{is_rollback, next, plan, Next, Progress, Step, View};
     use std::collections::BTreeMap;
     use std::os::unix::fs::DirBuilderExt;
     use std::path::{Path, PathBuf};
@@ -338,6 +346,7 @@ mod unix {
                     samples: positive("--samples")?,
                     step_ms: positive("--step-timeout")? * 1000,
                     failures: options.number("--failures")?.unwrap_or(0).min(u64::from(u32::MAX)),
+                    held: options.1.len() > 1,
                 })
             }
             "rollback" => Some(Change::Traffic { bps: 0 }),
@@ -353,8 +362,9 @@ mod unix {
         if sockets.is_empty() {
             sockets.push(std::env::var("ATTO_DEPLOY_SOCKET").map_err(|_| Failure::NoAction("--socket is required".into()))?);
         }
-        if verb == "canary" && sockets.len() > 1 {
-            return Err(Failure::NoAction("an automatic canary takes one --socket".into()));
+        let fleet = sockets.len() > 1;
+        if fleet && options.0.contains_key("--wait") {
+            return Err(Failure::NoAction("--wait takes one --socket: a canary in several processes needs this command".into()));
         }
         let clients: Vec<_> = sockets.iter().map(|s| (s.as_str(), Client::to(s, Duration::from_secs(timeout)))).collect();
         // Kept until the process has loaded its own copy.
@@ -371,7 +381,14 @@ mod unix {
             eprintln!("built {}", built.sha256);
             let stage = Change::Stage { sha256: built.sha256, image: built.image };
             if verb == "canary" {
-                one(&clients[0].1, "stage", &options, Some(&stage))?;
+                if fleet {
+                    match several(&clients, options.need("--cohort")?, &stage) {
+                        Err(Failure::Several(0)) => {}
+                        other => return other,
+                    }
+                } else {
+                    one(&clients[0].1, "stage", &options, Some(&stage))?;
+                }
                 eprintln!("staged; if the canary does not start, `abort` drops the new version");
             } else {
                 change = Some(stage);
@@ -389,7 +406,145 @@ mod unix {
         if options.0.contains_key("--epoch") {
             return Err(Failure::NoAction("--epoch belongs to one process, so it takes one --socket".into()));
         }
+        if matches!(change, Change::Canary { .. }) {
+            return canary_together(&clients, options.need("--cohort")?, &change);
+        }
         several(&clients, options.need("--cohort")?, &change)
+    }
+
+    /// One canary in several processes. Each of them counts its own evidence and
+    /// waits after a step; this command releases the step when all have passed
+    /// it. Without this command every process rolls back by itself.
+    fn canary_together(clients: &Clients, cohort: &str, change: &Change) -> Result<Reply, Failure> {
+        let Change::Canary { step_ms, failures, .. } = change else { unreachable!("the caller checked") };
+        let named = |socket: &str, e: Failure| match e {
+            Failure::NoAction(m) => Failure::NoAction(format!("{socket}: {m}")),
+            other => other,
+        };
+        let mut views = Vec::new();
+        for ((socket, _), seen) in clients.iter().zip(at_once(clients, Client::inspect)) {
+            let reply = seen.map_err(Failure::from).and_then(accept).map_err(|e| named(socket, e))?;
+            if reply.get("held_canary") != Some("1") {
+                return Err(Failure::NoAction(format!("{socket}: this process cannot take part in a canary with others; build it with a newer runtime")));
+            }
+            views.push(View::read(&reply, cohort).map_err(|m| Failure::NoAction(format!("{socket}: {m}")))?);
+        }
+        plan(change, &views).map_err(Failure::NoAction)?;
+        eprintln!("if this command stops, every process takes the new version back within {} seconds", step_ms.div_ceil(1000));
+        let epochs: BTreeMap<_, _> = clients.iter().zip(&views).map(|((socket, _), v)| (*socket, v.epoch)).collect();
+        let started = at_once_named(clients, |socket, client| apply(client, cohort, epochs[socket], change));
+        let mut why = None;
+        for ((socket, _), result) in clients.iter().zip(started) {
+            if let Err(e) = result {
+                why.get_or_insert(format!("the canary did not start in {socket}: {}", say(&e)));
+            }
+        }
+        let mut shown = String::new();
+        let mut silent = 0;
+        while why.is_none() {
+            let (mut seen, mut lost) = (Vec::new(), None);
+            for ((socket, _), answer) in clients.iter().zip(at_once(clients, Client::inspect)) {
+                match answer {
+                    Ok(reply) => match Progress::read(&reply, cohort) {
+                        Some(progress) => seen.push(progress),
+                        None => why = Some(format!("{socket} has no canary any more")),
+                    },
+                    Err(e) => lost = Some(format!("{socket} does not answer: {e}")),
+                }
+            }
+            if why.is_some() {
+                break;
+            }
+            if let Some(m) = lost {
+                silent += 1;
+                if silent == 3 {
+                    why = Some(m);
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+            silent = 0;
+            let passed = seen.iter().filter(|p| p.waiting || p.promoted()).count();
+            let now = format!("step {}, passed in {passed} of {} processes", seen.iter().map(|p| p.step).min().unwrap_or(0), seen.len());
+            if now != shown {
+                eprintln!("{now}");
+                shown = now;
+            }
+            match next(&seen, *failures) {
+                Next::Promoted => break,
+                Next::Stop(m) => why = Some(m),
+                Next::Release(which) => {
+                    let wanted: BTreeMap<_, _> = clients.iter().zip(&seen).zip(which).filter(|(_, go)| *go).map(|((c, p), _)| (c.0, p.epoch)).collect();
+                    // Whatever goes wrong here shows in the next round.
+                    at_once_named(clients, |socket, client| wanted.get(socket).map(|epoch| release(client, cohort, *epoch)));
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+        if let Some(why) = &why {
+            eprintln!("{why}; taking the new version back everywhere");
+            at_once(clients, |client| match client.inspect().ok().as_ref().and_then(|r| Progress::read(r, cohort)) {
+                Some(p) if !p.over() => drop(apply(client, cohort, p.epoch, &Change::CancelCanary)),
+                _ => {}
+            });
+        }
+        summary(clients, cohort)
+    }
+
+    /// A release needs no line on the screen and no resending.
+    fn release(client: &Client, cohort: &str, epoch: u64) {
+        if let Ok(Ok(id)) = client.issue(cohort) {
+            let _ = client.change(cohort, id, epoch, &Change::ContinueCanary, 0);
+        }
+    }
+
+    /// How a canary ended in each process, once it has ended.
+    fn summary(clients: &Clients, cohort: &str) -> Result<Reply, Failure> {
+        let ended = |client: &Client| {
+            for _ in 0..50 {
+                match client.inspect() {
+                    Ok(reply) if Progress::read(&reply, cohort).is_none_or(|p| p.over()) => return Some(reply),
+                    Ok(_) => std::thread::sleep(Duration::from_millis(200)),
+                    Err(_) => std::thread::sleep(Duration::from_secs(1)),
+                }
+            }
+            None
+        };
+        let (mut promoted, mut unknown) = (0, 0);
+        for ((socket, _), reply) in clients.iter().zip(at_once(clients, ended)) {
+            println!("process\t{socket}");
+            let Some(reply) = reply else {
+                println!("outcome\tunknown");
+                unknown += 1;
+                continue;
+            };
+            let phase = Progress::read(&reply, cohort).map_or("none".to_string(), |p| p.phase);
+            println!("outcome\t{phase}");
+            promoted += usize::from(phase == "promoted");
+            let reply = Reply { fields: reply.cohort(cohort).unwrap_or_default().to_vec(), ..reply };
+            print(&reply);
+            if let Some(warning) = restart_warning(&reply).filter(|_| phase == "promoted") {
+                eprintln!("{socket}: {warning}");
+            }
+        }
+        eprintln!("{promoted} of {} processes promoted the new version", clients.len());
+        if promoted > 0 && promoted < clients.len() {
+            eprintln!("they run different versions now; deploy one of the two again where it is missing");
+        }
+        Err(Failure::Several(match promoted {
+            n if n == clients.len() => 0,
+            _ if unknown > 0 => 3,
+            0 => 1,
+            _ => 4,
+        }))
+    }
+
+    fn say(e: &Failure) -> String {
+        match e {
+            Failure::NoAction(m) | Failure::Unknown(m) => m.clone(),
+            Failure::Refused(reply) => reply.status.clone(),
+            Failure::Several(_) => unreachable!("one process gives one result"),
+        }
     }
 
     /// The compiler builds for this machine only.
@@ -408,9 +563,13 @@ mod unix {
 
     /// Ask all processes at once; the answers keep their order.
     fn at_once<T: Send>(clients: &Clients, ask: impl Fn(&Client) -> T + Sync) -> Vec<T> {
+        at_once_named(clients, |_, client| ask(client))
+    }
+
+    fn at_once_named<T: Send>(clients: &Clients, ask: impl Fn(&str, &Client) -> T + Sync) -> Vec<T> {
         std::thread::scope(|scope| {
             let ask = &ask;
-            let running: Vec<_> = clients.iter().map(|(_, client)| scope.spawn(move || ask(client))).collect();
+            let running: Vec<_> = clients.iter().map(|(socket, client)| scope.spawn(move || ask(socket, client))).collect();
             running.into_iter().map(|r| r.join().expect("a request thread panicked")).collect()
         })
     }
