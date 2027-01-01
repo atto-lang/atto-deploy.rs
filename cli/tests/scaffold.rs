@@ -33,6 +33,12 @@ fn bad_requests_fail_closed() {
         &["canary", "--cohort", "c", "--steps", "10,100", "--samples", "0", "--step-timeout", "9"],
         &["canary", "--cohort", "c", "--steps", "10,100", "--samples", "5", "--step-timeout", "9", "--socket", "/a", "--socket", "/b"],
         &["stage", "--socket", "/nonexistent/s", "--cohort", "c", "--image", "/bin/sh", "--sha256", "12"],
+        &["keygen", "--out", "/nonexistent/k", "--name", "ann"],
+        &["keygen", "--out", "/nonexistent/k", "--name", "two words"],
+        &["sign", "--key", "/nonexistent/k", "--cohort", "c", "--sha256", &sha],
+        &["stage", "--socket", "/nonexistent/s", "--cohort", "c", "--image", "/bin/sh", "--sha256", &sha, "--signature", "AB"],
+        &["stage", "--socket", "/nonexistent/s", "--cohort", "c", "--image", "/bin/sh", "--sha256", &sha, "--sign-with", "/bin/sh"],
+        &["canary", "--cohort", "c", "--steps", "100", "--samples", "5", "--step-timeout", "9", "--sign-with", "/k"],
         &["inspect", "--service", "Pricing"],
         &["inspect", "--service", "../x"],
         &["inspect", "--service", "no-such-service-in-tests"],
@@ -55,7 +61,7 @@ fn help_and_version_are_explicit() {
     let help = run(&["--help"]);
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("Exit status"));
-    for verb in ["build", "inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt"] {
+    for verb in ["build", "inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt", "keygen", "sign"] {
         let out = run(&[verb, "--help"]);
         assert!(out.status.success(), "{verb}");
         assert_eq!(out.stdout, help.stdout, "{verb}");
@@ -436,4 +442,65 @@ fn a_cohort_of_tenants_is_shown_as_tenants() {
     let said = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(said.contains("refused: BUSY (another version is staged)"), "{said}");
     std::fs::remove_file(&path).unwrap();
+}
+
+/// Two processes: one takes only signed images, the other checks no signatures.
+#[cfg(unix)]
+#[test]
+fn an_image_is_signed_for_the_processes_that_check_it() {
+    use std::{io::*, os::unix::net::UnixListener};
+    let dir = std::path::PathBuf::from(format!("/tmp/atto-sign-test-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let fake = |name: &str, keys: &'static str| {
+        let path = dir.join(name);
+        let listener = UnixListener::bind(&path).unwrap();
+        let (heard, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let body = match line.split('\t').nth(1).unwrap().trim() {
+                    "inspect" => format!("cohort\tCart\nepoch\t3\n{keys}candidate_bps\t0\nstable\thost\ncandidate\tnone\n"),
+                    "issue" => "operation\t7:1\n".into(),
+                    _ => {
+                        heard.send(line).unwrap();
+                        "ran\t1\n".into()
+                    }
+                };
+                write!(stream, "atto-deploy-control/1\t0\tOK\n{body}end\n").unwrap();
+            }
+        });
+        (path.to_str().unwrap().to_string(), requests)
+    };
+    let (strict, open) = (fake("a", "trusted_keys\t1\n"), fake("b", ""));
+    let key = dir.join("key.pem");
+    let key = key.to_str().unwrap();
+    let text = |out: &[u8]| String::from_utf8_lossy(out).into_owned();
+    let trusted = text(&run(&["keygen", "--out", key, "--name", "ann"]).stdout);
+    let public = trusted.trim().rsplit(' ').nth(1).unwrap();
+    let sha = "ab".repeat(32);
+    let signed = text(&run(&["sign", "--key", key, "--cohort", "Cart", "--sha256", &sha]).stdout);
+    let signature = signed.trim().rsplit('\t').next().unwrap();
+    assert!(atto_deploy_core::sign::verify(public, &sha, "Cart", signature), "{trusted}{signed}");
+
+    let stage = ["stage", "--cohort", "Cart", "--image", key, "--sha256", &sha, "--socket", &strict.0];
+    let out = run(&stage);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out.stderr).contains("takes only signed images"), "{}", text(&out.stderr));
+    assert_eq!(strict.1.try_iter().count(), 0, "it was sent without a signature");
+
+    let end = format!("\tsignature:{signature}\n");
+    for given in [["--signature", signature], ["--sign-with", key]] {
+        let out = run(&[&stage[..], &given[..]].concat());
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        let heard: Vec<String> = strict.1.try_iter().collect();
+        assert!(heard.len() == 1 && heard[0].ends_with(&end), "{heard:?}");
+    }
+    let out = run(&[&stage[..], &["--sign-with", key, "--socket", &open.0]].concat());
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains(&format!("warning: {} trusts no keys", open.0)), "{}", text(&out.stderr));
+    let heard: Vec<String> = strict.1.try_iter().chain(open.1.try_iter()).collect();
+    assert!(heard.len() == 2 && heard[0].ends_with(&end) && !heard[1].contains("signature:"), "{heard:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
