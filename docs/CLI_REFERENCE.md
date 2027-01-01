@@ -167,6 +167,7 @@ Java and .NET programs have the same control socket, and the commands above work
 | Saved actors | Yes, also in NativeAOT programs | Yes |
 | `--source` | No, build the image first | No, build the image first |
 | `--key-argument` | Yes, for ordinary actors | No |
+| `--drain-policy` | No | No |
 
 Except for saved actors, .NET images need the JIT. How a program opens the socket: atto-source.net `docs/GENERAL_ACTOR_UPGRADE_V1.md` and `docs/DURABLE_KEYED_ACTORS_V1.md`, and atto-source.java #4230, #4245 and #4217.
 
