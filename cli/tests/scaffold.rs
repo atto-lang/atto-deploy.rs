@@ -384,6 +384,8 @@ exec sh -c "$3"
     assert!(far.contains(&format!("process\tweb1:{}/11.sock", here.display())), "{far}");
     let gone = ["--host", "gone", "--host", "web1"];
     assert!(call(2, &[&traffic("20")[..], &gone].concat()).contains("gone: the processes could not be listed"));
+    let seen = call(2, &[&["inspect"][..], &gone].concat());
+    assert!(seen.matches("process\t").count() == 3 && seen.contains("incomplete: gone"), "{seen}");
     let back = call(4, &[&["rollback", "--cohort", "c"][..], &gone].concat());
     assert!(back.contains("3 of 3 processes") && back.contains("not rolled back: gone"), "{back}");
     assert_eq!(call(0, &["inspect"]).matches("candidate_bps\t0").count(), 3);

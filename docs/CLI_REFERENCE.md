@@ -101,7 +101,7 @@ atto-deploy canary --service pricing --host web1 --host web2 --expect 6 \
 `--service NAME` finds the processes that were started under that name, so you do not list their sockets. They are then changed as described above.
 
 - **Where.** On this machine, or with `--host` on the named machines instead, through `ssh` as [below](#other-machines). Only processes of the user you log in as are found.
-- **Every machine must answer** and have at least one process. Otherwise nothing changes.
+- **Every machine must answer** and have at least one process. Otherwise nothing changes. `inspect` shows the processes it can find and ends with status 2.
 - **`--expect N`** refuses the change unless exactly N processes are found. Use it if a missing process would matter: one that is not running cannot be noticed otherwise.
 - **Processes that start meanwhile** are looked for when the change is done. The exit status is then 4; run the same command again.
 - **`rollback`** goes to all processes that can be found. If a machine does not answer, or the number differs from `--expect`, it says so and ends with status 4.

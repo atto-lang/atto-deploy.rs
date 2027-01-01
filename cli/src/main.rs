@@ -102,6 +102,7 @@ Services:
   processes found are then changed as above. If another one has started by the time
   the change is done, exit status 4 says so; run the command again. `rollback`
   does not wait for a machine that cannot be asked, and then ends with status 4.
+  `inspect` shows the others and ends with status 2.
   Processes are found in $ATTO_DEPLOY_DIR, or /tmp/atto-deploy-UID without it.
 
 Planning is separate: see `atto deploy plan` in the atto launcher.";
@@ -287,6 +288,10 @@ mod unix {
         }
     }
 
+    fn count(processes: usize) -> String {
+        format!("{processes} process{}", if processes == 1 { "" } else { "es" })
+    }
+
     /// The processes of a service, and what kept others from being found.
     fn find_service(options: &Options, name: &str, timeout: Duration) -> Result<(Vec<String>, Vec<String>), Failure> {
         let directory = std::env::var("ATTO_DEPLOY_DIR").unwrap_or_default();
@@ -306,7 +311,7 @@ mod unix {
             }
         }
         if let Some(n) = options.number("--expect")?.filter(|n| *n != sockets.len() as u64) {
-            missed.push(format!("{} processes of service '{name}' found, not {n}", sockets.len()));
+            missed.push(format!("{} of service '{name}' found, not {n}", count(sockets.len())));
         }
         Ok((sockets, missed))
     }
@@ -439,13 +444,16 @@ mod unix {
             return act(verb, &options, change, key_argument, out, options.1.clone(), timeout);
         };
         let (found, missed) = find_service(&options, name, timeout)?;
-        if found.is_empty() || (verb != "rollback" && !missed.is_empty()) {
+        if found.is_empty() || (!["rollback", "inspect"].contains(&verb.as_str()) && !missed.is_empty()) {
             return Err(Failure::NoAction(missed.join("; ")));
         }
-        eprintln!("{} processes of service '{name}'", found.len());
+        eprintln!("found {} of service '{name}'", count(found.len()));
         let result = act(verb, &options, change, key_argument, out, found.clone(), timeout);
         for m in &missed {
-            eprintln!("not rolled back: {m}");
+            eprintln!("{}: {m}", if verb == "inspect" { "incomplete" } else { "not rolled back" });
+        }
+        if verb == "inspect" {
+            return if missed.is_empty() { result } else { Err(Failure::Several(2)) };
         }
         let moves = ["stage", "traffic", "canary", "promote"].contains(&verb.as_str());
         let done = matches!(result, Ok(_) | Err(Failure::Several(0)));
