@@ -121,7 +121,16 @@ atto-deploy stage --cohort Cart --image v2.image --sha256 "$DIGEST" --sign-with 
 - **Processes without trusted keys** do not check signatures. The command then leaves the signature out and prints a warning. `inspect` shows `trusted_keys` for each cohort that checks them.
 - A key from OpenSSL works too: `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -pkeyopt ec_param_enc:named_curve`.
 
-Programs with general actors, from the LLVM and the Cranelift compiler, take the file with `--actor-control-trust FILE` next to `--actor-control-socket` or `--actor-control-service`. Only its owner may be able to write it. **.NET and Java do not check signatures yet.** The format, and which attacks it stops, are in atto-common-source `contracts/v1/hot-deploy/README.md`.
+How a process takes the file:
+
+| Program | Trusted keys |
+| --- | --- |
+| General actors, from the LLVM or the Cranelift compiler | `--actor-control-trust FILE` |
+| Java, compiled program | `--actor-control-trust=FILE` |
+| Java, host program | `endpoint.trust(file)` |
+| .NET | `TrustedKeys` of `SourceActorDeploy` |
+
+The options go next to `--actor-control-socket` or `--actor-control-service`. Only the owner of the file may be able to write it, or the process does not start. The format, and which attacks it stops, are in atto-common-source `contracts/v1/hot-deploy/README.md`.
 
 ## Automatic canary
 
