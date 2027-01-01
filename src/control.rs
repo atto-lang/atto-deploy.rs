@@ -108,7 +108,11 @@ pub enum Change {
     Abort,
     /// The process raises traffic through `steps_bps` by itself, and promotes
     /// or rolls back. Each step needs `samples` good messages within `step_ms`.
-    Canary { steps_bps: Vec<u32>, samples: u64, step_ms: u64, failures: u64 },
+    /// With `held` it waits for `ContinueCanary` after each step, and rolls back
+    /// if that does not come within `step_ms`.
+    Canary { steps_bps: Vec<u32>, samples: u64, step_ms: u64, failures: u64, held: bool },
+    /// Let a held canary go on from the step that has the given epoch.
+    ContinueCanary,
     /// Stop the running canary and drop its version.
     CancelCanary,
 }
@@ -125,10 +129,11 @@ impl Change {
             Self::Traffic { bps } => ("traffic", format!("\t{bps}")),
             Self::Promote => ("promote", String::new()),
             Self::Abort => ("abort", String::new()),
-            Self::Canary { steps_bps, samples, step_ms, failures } => {
+            Self::Canary { steps_bps, samples, step_ms, failures, held } => {
                 let steps: Vec<_> = steps_bps.iter().map(u32::to_string).collect();
-                ("canary-start", format!("\t{}\t{samples},{step_ms},{failures}", steps.join(",")))
+                ("canary-start", format!("\t{}\t{samples},{step_ms},{failures}{}", steps.join(","), if *held { ",held" } else { "" }))
             }
+            Self::ContinueCanary => ("canary-continue", String::new()),
             // It always applies, so it carries no epoch.
             Self::CancelCanary => return Ok(format!("canary-cancel\t{cohort}\t{}\t{}", id.namespace, id.sequence)),
         };
@@ -319,8 +324,10 @@ mod tests {
 
     #[test]
     fn canary_requests_match_the_wire_format() {
-        let start = Change::Canary { steps_bps: vec![100, 10_000], samples: 20, step_ms: 60_000, failures: 0 };
-        assert_eq!(start.line("c", ID, 7, None).unwrap(), "canary-start\tc\t9\t4\t7\t100,10000\t20,60000,0");
+        let start = |held| Change::Canary { steps_bps: vec![100, 10_000], samples: 20, step_ms: 60_000, failures: 0, held };
+        assert_eq!(start(false).line("c", ID, 7, None).unwrap(), "canary-start\tc\t9\t4\t7\t100,10000\t20,60000,0");
+        assert_eq!(start(true).line("c", ID, 7, None).unwrap(), "canary-start\tc\t9\t4\t7\t100,10000\t20,60000,0,held");
+        assert_eq!(Change::ContinueCanary.line("c", ID, 7, None).unwrap(), "canary-continue\tc\t9\t4\t7");
         assert_eq!(Change::CancelCanary.line("c", ID, 7, None).unwrap(), "canary-cancel\tc\t9\t4");
     }
 

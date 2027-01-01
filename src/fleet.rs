@@ -50,9 +50,9 @@ pub fn plan(change: &Change, views: &[View]) -> Result<Vec<Step>, String> {
         let already = |v: &View| v.bps == Some(0) && !v.canary;
         return Ok(views.iter().map(|v| if already(v) { Step::Already } else { Step::Run }).collect());
     }
-    if matches!(change, Change::Canary { .. } | Change::CancelCanary) {
+    if matches!(change, Change::Canary { held: false, .. } | Change::CancelCanary | Change::ContinueCanary) {
         // Each process would decide alone, and they could end up apart.
-        return Err("an automatic canary takes one process".into());
+        return Err("only a held canary can run in several processes".into());
     }
     if views.iter().any(|v| v.canary) {
         return Err("an automatic canary is running; wait for it, or stop it with rollback".into());
@@ -111,8 +111,79 @@ pub fn plan(change: &Change, views: &[View]) -> Result<Vec<Step>, String> {
             }
             Ok(known.iter().map(|k| step(k.1.is_none())).collect())
         }
-        Change::Canary { .. } | Change::CancelCanary => unreachable!("refused above"),
+        Change::Canary { .. } => {
+            if candidate.is_none() || known.iter().any(|k| k.1.is_none()) {
+                return Err("the new version is not staged in every process".into());
+            }
+            if known.iter().any(|k| k.2 != 0) {
+                return Err("the new version already has traffic; run rollback first".into());
+            }
+            Ok(vec![Step::Run; known.len()])
+        }
+        Change::CancelCanary | Change::ContinueCanary => unreachable!("refused above"),
     }
+}
+
+/// What one process says about a canary that is moved together with others.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub epoch: u64,
+    /// `running`, `rolling-back`, `promoted`, `rolled-back` or `halted`.
+    pub phase: String,
+    /// Counted from 1.
+    pub step: u32,
+    /// The step has passed here.
+    pub waiting: bool,
+    pub failures: u64,
+}
+
+impl Progress {
+    /// `None`: the process has no canary of this cohort (any more).
+    pub fn read(inventory: &Reply, cohort: &str) -> Option<Self> {
+        let fields = inventory.cohort(cohort)?;
+        let get = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        Some(Self {
+            epoch: get("epoch")?.parse().ok()?,
+            phase: get("canary")?.to_string(),
+            step: get("canary_step")?.split('/').next()?.parse().ok()?,
+            waiting: get("canary_waiting") == Some("1"),
+            failures: get("canary_failures")?.parse().ok()?,
+        })
+    }
+    pub fn promoted(&self) -> bool {
+        self.phase == "promoted"
+    }
+    /// The process is done with its canary, one way or the other.
+    pub fn over(&self) -> bool {
+        !matches!(self.phase.as_str(), "running" | "rolling-back")
+    }
+}
+
+/// What to do next with canaries that run in several processes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// Release these, in the order of the processes. Perhaps none.
+    Release(Vec<bool>),
+    /// Take the new version back everywhere.
+    Stop(String),
+    Promoted,
+}
+
+/// A step is over when it has passed in every process. This looks only at where
+/// the processes are now, so a release that was lost is simply sent again.
+pub fn next(seen: &[Progress], allowed_failures: u64) -> Next {
+    if seen.iter().all(Progress::promoted) {
+        return Next::Promoted;
+    }
+    if let Some(p) = seen.iter().find(|p| p.phase != "running" && !p.promoted()) {
+        return Next::Stop(format!("a process took the new version back in step {}", p.step));
+    }
+    let failures = seen.iter().fold(0u64, |sum, p| sum.saturating_add(p.failures));
+    if failures > allowed_failures {
+        return Next::Stop(format!("{failures} failures in all processes together"));
+    }
+    let passed = |step: u32| seen.iter().all(|p| p.promoted() || p.step > step || (p.step == step && p.waiting));
+    Next::Release(seen.iter().map(|p| !p.promoted() && p.waiting && passed(p.step)).collect())
 }
 
 #[cfg(test)]
@@ -180,5 +251,56 @@ mod tests {
         let got = View::read(&text("candidate_bps\tunknown\nstable\tunknown\ncandidate\tunknown\n"), "c").unwrap();
         assert_eq!(got, View { epoch: 4, ..LOST });
         assert!(View::read(&text(""), "other").is_err());
+    }
+
+    fn held() -> Change {
+        Change::Canary { steps_bps: vec![10_000], samples: 1, step_ms: 1, failures: 0, held: true }
+    }
+
+    #[test]
+    fn a_canary_of_several_processes_needs_the_same_versions_and_no_traffic() {
+        assert_eq!(plan(&held(), &[view("a", "b", 0), view("a", "b", 0)]).unwrap(), [Run, Run]);
+        for views in [
+            [view("a", "b", 0), view("a", "", 0)],
+            [view("a", "b", 0), view("a", "c", 0)],
+            [view("a", "b", 0), view("c", "b", 0)],
+            [view("a", "b", 0), view("a", "b", 100)],
+            [view("a", "b", 0), View { canary: true, ..view("a", "b", 0) }],
+            [view("a", "", 0), view("a", "", 0)],
+            [view("a", "b", 0), LOST],
+        ] {
+            assert!(plan(&held(), &views).is_err(), "{views:?}");
+        }
+    }
+
+    fn at(step: u32, waiting: bool) -> Progress {
+        Progress { epoch: 1, phase: "running".into(), step, waiting, failures: 0 }
+    }
+    fn phase(name: &str) -> Progress {
+        Progress { phase: name.into(), ..at(3, false) }
+    }
+
+    #[test]
+    fn a_step_ends_when_it_has_passed_everywhere() {
+        assert_eq!(next(&[at(1, true), at(1, false)], 0), Next::Release(vec![false, false]));
+        assert_eq!(next(&[at(1, true), at(1, true)], 0), Next::Release(vec![true, true]));
+        // The second release was lost: only that process gets it again.
+        assert_eq!(next(&[at(2, false), at(1, true)], 0), Next::Release(vec![false, true]));
+        assert_eq!(next(&[at(2, true), at(1, true)], 0), Next::Release(vec![false, true]));
+        assert_eq!(next(&[phase("promoted"), at(3, true)], 0), Next::Release(vec![false, true]));
+        assert_eq!(next(&[phase("promoted"), at(3, false)], 0), Next::Release(vec![false, false]));
+        assert_eq!(next(&[phase("promoted"), phase("promoted")], 0), Next::Promoted);
+    }
+
+    #[test]
+    fn one_bad_process_stops_all_of_them() {
+        for end in ["rolled-back", "rolling-back", "halted"] {
+            assert!(matches!(next(&[at(1, true), phase(end)], 9), Next::Stop(_)), "{end}");
+            assert!(matches!(next(&[phase("promoted"), phase(end)], 9), Next::Stop(_)), "{end}");
+        }
+        // Failures count together, although each process knows only its own.
+        let one = Progress { failures: 1, ..at(1, true) };
+        assert_eq!(next(&[one.clone(), one.clone()], 2), Next::Release(vec![true, true]));
+        assert!(matches!(next(&[one.clone(), one], 1), Next::Stop(_)));
     }
 }
