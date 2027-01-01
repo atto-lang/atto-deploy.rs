@@ -84,9 +84,19 @@ atto-deploy stage --cohort Cart --image fix.image --sha256 "$DIGEST" --drain-pol
 An actor changes after its old work has ended: old messages that the new version cannot read and, if the state fields differ, the receives that have begun. A process waits `--actor-drain-ms` for that (30 seconds by default). `--drain-policy` says what happens then:
 
 - **`roll-back`**: the actor keeps its old code and all of its work. It counts as unhealthy.
-- **`cancel`**: its receives are cancelled, with their cleanup, and the old messages are lost, although their senders were told that they had arrived. Then it changes. The process writes what was lost to its standard error.
+- **`cancel`**: its receives are cancelled, with their cleanup, and the old messages are lost, although their senders were told that they had arrived. Then it changes. `inspect` counts both, see below.
 
 Without the option, the process does what it was started with (`--actor-drain-policy`, and `roll-back` without that).
+
+`inspect` shows how it goes:
+
+| Line | Meaning |
+|---|---|
+| `draining` | Actors that still finish old work. The numbers below are final once this is 0. |
+| `receives_cancelled` | Receives that late actors gave up since the last `stage`. |
+| `messages_lost` | Messages that were accepted and then dropped, since the last `stage`. |
+
+A runtime that does not count them leaves the lines out. Each loss is also written to the standard error of the process.
 
 - It belongs to `stage`, and to `canary` with `--source`. It holds for every move of this version, also back, until the version is promoted or dropped. `inspect` shows it as `drain`.
 - With several processes, all must have the version staged with the same policy.
