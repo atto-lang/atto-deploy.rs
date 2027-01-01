@@ -4,7 +4,7 @@
 //! stop halfway. Running the same change again must then finish it: a process
 //! that is already where the change leads is left alone.
 
-use crate::control::{Change, Reply};
+use crate::control::{Change, DrainPolicy, Reply};
 
 /// One cohort of one process, from its `inspect` reply. `None` means that the
 /// process does not know, because its host changed the routing itself.
@@ -20,6 +20,10 @@ pub struct View {
     pub key_argument: u64,
     /// The process can choose actors by a constructor argument.
     pub knows_keys: bool,
+    /// What the candidate was staged with.
+    pub drain: DrainPolicy,
+    /// The process can take a drain policy for one deploy.
+    pub knows_drain: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,13 +48,22 @@ impl View {
                 Some(key) => key.strip_prefix("argument:").and_then(|n| n.parse().ok()).ok_or("the process chooses actors in a way that this command does not know")?,
             },
             knows_keys: inventory.get("rollout_key") == Some("1"),
+            drain: match get("drain") {
+                None => DrainPolicy::Process,
+                Some(policy) => DrainPolicy::parse(policy).ok_or("the process has a drain policy that this command does not know")?,
+            },
+            knows_drain: inventory.get("drain_policy") == Some("1"),
         })
     }
 
     /// Why this process cannot take the change at all.
     pub fn refuses(&self, change: &Change) -> Option<String> {
-        let keyed = matches!(change, Change::Stage { key_argument, .. } if *key_argument > 0);
-        (keyed && !self.knows_keys).then(|| "this process cannot choose actors by --key-argument; build it with a newer runtime".into())
+        let Change::Stage { key_argument, drain, .. } = change else { return None };
+        if *key_argument > 0 && !self.knows_keys {
+            return Some("this process cannot choose actors by --key-argument; build it with a newer runtime".into());
+        }
+        (*drain != DrainPolicy::Process && !self.knows_drain)
+            .then(|| "this process cannot take a --drain-policy; start it with --actor-drain-policy, or build it with a newer runtime".into())
     }
 }
 
@@ -120,6 +133,15 @@ pub fn plan(change: &Change, views: &[View]) -> Result<Vec<Step>, String> {
     keys.dedup();
     if keys.len() > 1 && !matches!(change, Change::Abort) {
         return Err("the new version is staged with another --key-argument; abort it first".into());
+    }
+    // Otherwise actors would lose work in some processes only.
+    let mut drains: Vec<DrainPolicy> = views.iter().filter(|v| matches!(v.candidate, Some(Some(_)))).map(|v| v.drain).collect();
+    if let Change::Stage { drain, .. } = change {
+        drains.push(*drain);
+    }
+    drains.dedup();
+    if drains.len() > 1 && !matches!(change, Change::Abort) {
+        return Err("the new version is staged with another --drain-policy; abort it first".into());
     }
     let candidate = candidates.first().copied();
     // A process that was already promoted runs the others' candidate.
@@ -244,17 +266,17 @@ mod tests {
 
     fn view(stable: &str, candidate: &str, bps: u32) -> View {
         let candidate = (!candidate.is_empty()).then(|| candidate.to_string());
-        View { epoch: 1, bps: Some(bps), stable: Some(stable.into()), candidate: Some(candidate), canary: false, key_argument: 0, knows_keys: true }
+        View { epoch: 1, bps: Some(bps), stable: Some(stable.into()), candidate: Some(candidate), canary: false, key_argument: 0, knows_keys: true, drain: DrainPolicy::Process, knows_drain: true }
     }
     fn stage(sha: &str) -> Change {
-        Change::Stage { sha256: sha.into(), image: "/i".into(), key_argument: 0 }
+        Change::Stage { sha256: sha.into(), image: "/i".into(), key_argument: 0, drain: DrainPolicy::Process }
     }
-    const LOST: View = View { epoch: 1, bps: None, stable: None, candidate: None, canary: false, key_argument: 0, knows_keys: true };
+    const LOST: View = View { epoch: 1, bps: None, stable: None, candidate: None, canary: false, key_argument: 0, knows_keys: true, drain: DrainPolicy::Process, knows_drain: true };
 
     #[test]
     fn all_processes_choose_by_the_same_key() {
         let keyed = |key_argument| View { key_argument, ..view("a", "b", 0) };
-        let stage = |key_argument| Change::Stage { sha256: "b".into(), image: "/i".into(), key_argument };
+        let stage = |key_argument| Change::Stage { sha256: "b".into(), image: "/i".into(), key_argument, drain: DrainPolicy::Process };
         assert_eq!(plan(&stage(1), &[keyed(1), view("a", "", 0)]).unwrap(), [Already, Run]);
         for (change, views) in [
             (stage(1), [keyed(2), view("a", "", 0)]),
@@ -268,6 +290,28 @@ mod tests {
         }
         assert_eq!(plan(&Change::Abort, &[keyed(1), keyed(2)]).unwrap(), [Run, Run]);
         assert_eq!(plan(&Change::Traffic { bps: 0 }, &[View { bps: Some(5), ..keyed(1) }, keyed(2)]).unwrap(), [Run, Already]);
+    }
+
+    #[test]
+    fn all_processes_treat_late_actors_the_same() {
+        use DrainPolicy::{Cancel, Process, RollBack};
+        let staged = |drain| View { drain, ..view("a", "b", 0) };
+        let stage = |drain| Change::Stage { sha256: "b".into(), image: "/i".into(), key_argument: 0, drain };
+        let old = View { knows_drain: false, ..view("a", "", 0) };
+        assert_eq!(plan(&stage(Cancel), &[staged(Cancel), view("a", "", 0)]).unwrap(), [Already, Run]);
+        assert_eq!(plan(&stage(Process), &[view("a", "", 0), old.clone()]).unwrap(), [Run, Run]);
+        for (change, views) in [
+            (stage(Cancel), [staged(RollBack), view("a", "", 0)]),
+            (stage(Process), [staged(Cancel), view("a", "", 0)]),
+            (stage(Cancel), [view("a", "", 0), old.clone()]),
+            (stage(RollBack), [view("a", "", 0), old]),
+            (Change::Traffic { bps: 1 }, [staged(Cancel), staged(Process)]),
+            (held(), [staged(Cancel), staged(RollBack)]),
+        ] {
+            assert!(plan(&change, &views).is_err(), "{change:?} {views:?}");
+        }
+        assert_eq!(plan(&Change::Abort, &[staged(Cancel), staged(Process)]).unwrap(), [Run, Run]);
+        assert_eq!(plan(&Change::Traffic { bps: 0 }, &[View { bps: Some(5), ..staged(Cancel) }, staged(Process)]).unwrap(), [Run, Already]);
     }
 
     #[test]
@@ -336,7 +380,7 @@ mod tests {
 
     #[test]
     fn reads_an_inventory() {
-        let text = |body: &str| Reply::parse(&format!("atto-deploy-control/1\t0\tOK\nrollout_key\t1\ncohort\tc\nepoch\t4\n{body}end\n")).unwrap();
+        let text = |body: &str| Reply::parse(&format!("atto-deploy-control/1\t0\tOK\nrollout_key\t1\ndrain_policy\t1\ncohort\tc\nepoch\t4\n{body}end\n")).unwrap();
         let got = View::read(&text("candidate_bps\t0\nstable\thost\ncandidate\tnone\n"), "c").unwrap();
         assert_eq!(got, View { epoch: 4, ..view("host", "", 0) });
         let got = View::read(&text("candidate_bps\tunknown\nstable\tunknown\ncandidate\tunknown\n"), "c").unwrap();
@@ -344,9 +388,13 @@ mod tests {
         let keyed = |key: &str| View::read(&text(&format!("candidate_bps\t0\nstable\ta\ncandidate\tb\nkey\t{key}\n")), "c");
         assert_eq!(keyed("argument:2").unwrap(), View { epoch: 4, key_argument: 2, ..view("a", "b", 0) });
         assert!(keyed("name:customer").is_err());
+        let drains = |policy: &str| View::read(&text(&format!("candidate_bps\t0\nstable\ta\ncandidate\tb\ndrain\t{policy}\n")), "c");
+        assert_eq!(drains("cancel").unwrap(), View { epoch: 4, drain: DrainPolicy::Cancel, ..view("a", "b", 0) });
+        assert!(drains("wait").is_err());
         assert!(View::read(&text(""), "other").is_err());
         let older = Reply::parse("atto-deploy-control/1\t0\tOK\ncohort\tc\nepoch\t4\nend\n").unwrap();
-        assert!(!View::read(&older, "c").unwrap().knows_keys);
+        let older = View::read(&older, "c").unwrap();
+        assert!(!older.knows_keys && !older.knows_drain);
     }
 
     fn held() -> Change {

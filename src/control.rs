@@ -99,13 +99,35 @@ impl Reply {
     }
 }
 
+/// What happens to an actor whose old receives or old mail do not end in time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DrainPolicy {
+    /// As the process was started.
+    #[default]
+    Process,
+    /// It keeps its old code.
+    RollBack,
+    /// It gives them up, and then changes.
+    Cancel,
+}
+
+impl DrainPolicy {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "roll-back" => Some(Self::RollBack),
+            "cancel" => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+}
+
 /// A change to one cohort.
 #[derive(Clone, Debug)]
 pub enum Change {
     /// `key_argument` names the constructor argument, counted from 1, that
     /// decides which actors try the version: actors with equal values move
     /// together. 0: each actor is chosen by itself.
-    Stage { sha256: String, image: PathBuf, key_argument: u64 },
+    Stage { sha256: String, image: PathBuf, key_argument: u64, drain: DrainPolicy },
     Traffic { bps: u32 },
     Promote,
     Abort,
@@ -124,7 +146,7 @@ impl Change {
     /// `uploaded` is where the process finds the image, if not at its own path.
     fn line(&self, cohort: &str, id: OperationId, epoch: u64, uploaded: Option<&Path>) -> Result<String, Error> {
         let (verb, rest) = match self {
-            Self::Stage { sha256, image, key_argument } => {
+            Self::Stage { sha256, image, key_argument, drain } => {
                 let image = uploaded.unwrap_or(image);
                 let image = image.to_str().ok_or_else(|| Error::NotSent("the image path is not UTF-8".into()))?;
                 // The path must not pass for another field.
@@ -132,7 +154,12 @@ impl Change {
                     return Err(Error::NotSent("the image path contains a tab".into()));
                 }
                 let key = if *key_argument > 0 { format!("\targument:{key_argument}") } else { String::new() };
-                ("stage", format!("\t{sha256}\t{image}{key}"))
+                let drain = match drain {
+                    DrainPolicy::Process => "",
+                    DrainPolicy::RollBack => "\tdrain:roll-back",
+                    DrainPolicy::Cancel => "\tdrain:cancel",
+                };
+                ("stage", format!("\t{sha256}\t{image}{key}{drain}"))
             }
             Self::Traffic { bps } => ("traffic", format!("\t{bps}")),
             Self::Promote => ("promote", String::new()),
@@ -197,7 +224,7 @@ impl Client {
     fn call(&self, request: &str) -> Result<Reply, Error> {
         let line = format!("{PROTOCOL}\t{request}\n");
         let tabs = |s: &str| s.matches('\t').count();
-        if line.len() > MAX_REQUEST || line.matches('\n').count() != 1 || line.contains('\0') || tabs(&line) > 8 {
+        if line.len() > MAX_REQUEST || line.matches('\n').count() != 1 || line.contains('\0') || tabs(&line) > 9 {
             return Err(Error::NotSent("an argument is too long or contains a tab, newline or NUL".into()));
         }
         let not_sent = |e: std::io::Error| Error::NotSent(format!("{}: {e}", self.socket.display()));
@@ -341,16 +368,30 @@ mod tests {
 
     #[test]
     fn stage_requests_match_the_wire_format() {
-        let stage = |key_argument| Change::Stage { sha256: "ab".into(), image: "/i".into(), key_argument };
-        assert_eq!(stage(0).line("c", ID, 7, None).unwrap(), "stage\tc\t9\t4\t7\tab\t/i");
-        assert_eq!(stage(2).line("c", ID, 7, None).unwrap(), "stage\tc\t9\t4\t7\tab\t/i\targument:2");
+        let stage = |key_argument, drain| Change::Stage { sha256: "ab".into(), image: "/i".into(), key_argument, drain };
+        for (change, options) in [
+            (stage(0, DrainPolicy::Process), ""),
+            (stage(2, DrainPolicy::Process), "\targument:2"),
+            (stage(0, DrainPolicy::RollBack), "\tdrain:roll-back"),
+            (stage(2, DrainPolicy::Cancel), "\targument:2\tdrain:cancel"),
+        ] {
+            assert_eq!(change.line("c", ID, 7, None).unwrap(), format!("stage\tc\t9\t4\t7\tab\t/i{options}"));
+        }
+    }
+
+    #[test]
+    fn the_longest_request_is_sent() {
+        let (socket, seen) = serve("longest", vec![Some(OK)]);
+        let change = Change::Stage { sha256: "ab".into(), image: "/i".into(), key_argument: 2, drain: DrainPolicy::Cancel };
+        assert!(Client::new(&socket, Duration::from_secs(5)).change("c", ID, 7, &change, 0).unwrap().ok());
+        assert_eq!(seen.join().unwrap(), ["atto-deploy-control/1\tstage\tc\t9\t4\t7\tab\t/i\targument:2\tdrain:cancel\n"]);
     }
 
     #[test]
     fn arguments_cannot_add_fields_or_lines() {
         let client = Client::new("/nonexistent/atto.sock", Duration::from_secs(1));
         for image in ["/a\tb", "/a\nb", "/a\0b"] {
-            let change = Change::Stage { sha256: "0".repeat(64), image: image.into(), key_argument: 0 };
+            let change = Change::Stage { sha256: "0".repeat(64), image: image.into(), key_argument: 0, drain: DrainPolicy::Process };
             let Err(Error::NotSent(m)) = client.change("c", ID, 1, &change, 0) else { panic!("{image:?}") };
             assert!(m.contains("tab"), "{m}");
         }

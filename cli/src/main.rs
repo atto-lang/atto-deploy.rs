@@ -64,6 +64,14 @@ Options:
                    `inspect` lists them as `arguments`; N is the position, from 1.
                    Without it each actor is chosen by itself. For `stage`, and
                    for `canary` with --source
+  --drain-policy P   what happens to an actor that is still busy with old work when
+                   the process's time for that (--actor-drain-ms) is over:
+                     roll-back  it keeps its old code
+                     cancel     its receives are cancelled, mail that only the old
+                                code can read is lost, and it changes
+                   It holds for all moves of this version, also back. Without it
+                   the process does what it was started with. For `stage`, and for
+                   `canary` with --source
   --epoch N        refuse the change unless the cohort is at routing epoch N
                    (default: the epoch read just before the change)
   --steps LIST     percentages, rising and ending in 100, such as 1,10,50,100
@@ -110,7 +118,7 @@ Tenants:
   A process that runs tenants in VMs can offer the program that they run as a
   cohort. `inspect` then says `member_kind tenant`. A tenant switches as a whole,
   and --percent and --steps count tenants. Use --image with the lowered library;
-  --source and --key-argument are not for tenants.
+  --source, --key-argument and --drain-policy are not for tenants.
 
 Planning is separate: see `atto deploy plan` in the atto launcher.";
 
@@ -129,7 +137,7 @@ fn main() -> ExitCode {
 mod unix {
     use super::USAGE;
     use atto_deploy_core::build::{build, Built, Kind, Toolchain};
-    use atto_deploy_core::control::{Change, Client, Error, OperationId, Reply};
+    use atto_deploy_core::control::{Change, Client, DrainPolicy, Error, OperationId, Reply};
     use atto_deploy_core::fleet::{argument_position, is_rollback, next, plan, Next, Progress, Step, View};
     use atto_deploy_core::service;
     use std::collections::BTreeMap;
@@ -246,9 +254,9 @@ mod unix {
             let extra: &[&str] = match verb {
                 "build" => &["--source", "--compiler", "--out", "--upgrade-from"],
                 "inspect" => &[],
-                "stage" => &["--cohort", "--epoch", "--key-argument", "--image", "--sha256", "--source", "--compiler", "--out", "--upgrade-from"],
+                "stage" => &["--cohort", "--epoch", "--key-argument", "--drain-policy", "--image", "--sha256", "--source", "--compiler", "--out", "--upgrade-from"],
                 "traffic" => &["--cohort", "--epoch", "--percent"],
-                "canary" => &["--cohort", "--epoch", "--key-argument", "--steps", "--samples", "--step-timeout", "--failures", "--wait", "--source", "--compiler", "--out", "--upgrade-from"],
+                "canary" => &["--cohort", "--epoch", "--key-argument", "--drain-policy", "--steps", "--samples", "--step-timeout", "--failures", "--wait", "--source", "--compiler", "--out", "--upgrade-from"],
                 "rollback" | "promote" | "abort" => &["--cohort", "--epoch"],
                 "receipt" => &["--cohort", "--operation"],
                 _ => return Err(format!("unknown command '{verb}'")),
@@ -326,6 +334,11 @@ mod unix {
             }
             argument_position(name, cohort, &inventories).map_err(Failure::NoAction)
         }
+    }
+
+    fn drain_policy(options: &Options) -> Result<DrainPolicy, Failure> {
+        let Some(given) = options.0.get("--drain-policy") else { return Ok(DrainPolicy::Process) };
+        DrainPolicy::parse(given).ok_or_else(|| Failure::NoAction("--drain-policy is roll-back or cancel".into()))
     }
 
     fn count(processes: usize) -> String {
@@ -423,8 +436,11 @@ mod unix {
             return Err(Failure::NoAction("--out, --upgrade-from and --compiler need --source".into()));
         }
         let key = Key::read(&options)?;
-        if key.is_some() && verb == "canary" && !from_source {
-            return Err(Failure::NoAction("the version is already staged; give --key-argument to `stage`".into()));
+        let drain = drain_policy(&options)?;
+        if verb == "canary" && !from_source {
+            if let Some(name) = ["--key-argument", "--drain-policy"].iter().find(|name| options.0.contains_key(**name)) {
+                return Err(Failure::NoAction(format!("the version is already staged; give {name} to `stage`")));
+            }
         }
         let change = match verb.as_str() {
             "stage" if from_source => {
@@ -441,7 +457,7 @@ mod unix {
                 let image = options.need("--image")?;
                 // The process has its own working directory.
                 let image = std::fs::canonicalize(image).map_err(|e| Failure::NoAction(format!("{image}: {e}")))?;
-                Some(Change::Stage { sha256, image, key_argument: 0 }) // set below, when the processes are known
+                Some(Change::Stage { sha256, image, key_argument: 0, drain }) // the key is set below, when the processes are known
             }
             "traffic" => {
                 let bps = basis_points(options.need("--percent")?);
@@ -548,7 +564,7 @@ mod unix {
             eprintln!("built {}", built.sha256);
             // Another version may have been promoted during the build.
             let key_argument = position()?;
-            let stage = Change::Stage { sha256: built.sha256, image: built.image, key_argument };
+            let stage = Change::Stage { sha256: built.sha256, image: built.image, key_argument, drain: drain_policy(options)? };
             if verb == "canary" {
                 if fleet {
                     match several(&clients, options.need("--cohort")?, &stage) {
