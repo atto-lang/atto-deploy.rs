@@ -384,12 +384,12 @@ mod tests {
                 format!("enum M{to}{{{}}}", cases.join(","))
             };
             let mut found = Messages::default();
-            for to in 0..4 {
-                found.takes.insert(WHO[to].into(), [text(to, self.takes[version][to])].into());
-                for from in 0..5 {
+            for (to, name) in WHO.iter().enumerate().take(4) {
+                found.takes.insert(name.to_string(), [text(to, self.takes[version][to])].into());
+                for (from, sender) in WHO.iter().enumerate() {
                     let sent = self.sends[version][from][to];
                     if sent != 0 {
-                        found.sends.insert((WHO[from].into(), WHO[to].into(), text(to, sent)));
+                        found.sends.insert((sender.to_string(), name.to_string(), text(to, sent)));
                     }
                 }
             }
