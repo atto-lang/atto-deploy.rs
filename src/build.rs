@@ -4,6 +4,7 @@
 //! The digest is computed from the bytes that were just linked, so it is what a
 //! build record would say, not a claim about somebody else's file.
 
+use crate::changes::{compare, Changes};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs;
@@ -111,6 +112,18 @@ fn contained(work: &Path, source: &Path, upgrade_from: Option<&Path>, tools: &To
     #[cfg(not(target_vendor = "apple"))]
     link.args(["-Wl,-Bsymbolic", "-Wl,--unresolved-symbols=ignore-all"]);
     run(link.args(["-x", "ir", IR, "-o", IMAGE]), "clang")
+}
+
+/// Which actor types differ between two versions of a program. `work` must exist.
+/// Both compilers start from the same checked program, so `atto-llvm` answers for
+/// programs of either one.
+pub fn changes(old: &Path, new: &Path, work: &Path, compiler: &OsString) -> Result<Changes, String> {
+    let ir = |source: &Path, name: &str| {
+        let out = work.join(name);
+        run(Command::new(compiler).arg("--emit-nominal-llvm-v1").arg(source).arg("-o").arg(&out), "the compiler")?;
+        fs::read_to_string(&out).map_err(|e| format!("the compiler wrote nothing: {e}"))
+    };
+    compare(&ir(old, "old.ll")?, &ir(new, "new.ll")?)
 }
 
 /// The same steps as atto-source.llvm's `scripts/build-actor-image.sh`.
