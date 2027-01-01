@@ -17,6 +17,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "atto-deploy-crash"
+version = "0.1.0"
+dependencies = [
+ "atto-deploy-core",
+ "sha2",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
