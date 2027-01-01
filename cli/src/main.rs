@@ -53,6 +53,11 @@ Options:
                    with --compiler: the process checks that in `stage`
   --sha256 HEX     expected digest of FILE. Take it from your build record, not
                    from FILE itself
+  --key-argument N   choose the actors that try the new version by the Nth argument
+                   of their constructor, such as a customer: actors with the same
+                   value move together, in every process. It is an int or a String.
+                   Without it each actor is chosen by itself. For `stage`, and
+                   for `canary` with --source
   --epoch N        refuse the change unless the cohort is at routing epoch N
                    (default: the epoch read just before the change)
   --steps LIST     percentages, rising and ending in 100, such as 1,10,50,100
@@ -219,9 +224,9 @@ mod unix {
             let extra: &[&str] = match verb {
                 "build" => &["--source", "--compiler", "--out", "--upgrade-from"],
                 "inspect" => &[],
-                "stage" => &["--cohort", "--epoch", "--image", "--sha256", "--source", "--compiler", "--out", "--upgrade-from"],
+                "stage" => &["--cohort", "--epoch", "--key-argument", "--image", "--sha256", "--source", "--compiler", "--out", "--upgrade-from"],
                 "traffic" => &["--cohort", "--epoch", "--percent"],
-                "canary" => &["--cohort", "--epoch", "--steps", "--samples", "--step-timeout", "--failures", "--wait", "--source", "--compiler", "--out", "--upgrade-from"],
+                "canary" => &["--cohort", "--epoch", "--key-argument", "--steps", "--samples", "--step-timeout", "--failures", "--wait", "--source", "--compiler", "--out", "--upgrade-from"],
                 "rollback" | "promote" | "abort" => &["--cohort", "--epoch"],
                 "receipt" => &["--cohort", "--operation"],
                 _ => return Err(format!("unknown command '{verb}'")),
@@ -308,6 +313,13 @@ mod unix {
         if !from_source && ["--out", "--upgrade-from", "--compiler"].iter().any(|name| options.0.contains_key(*name)) {
             return Err(Failure::NoAction("--out, --upgrade-from and --compiler need --source".into()));
         }
+        let key_argument = match options.number("--key-argument")? {
+            Some(0) => return Err(Failure::NoAction("--key-argument counts from 1".into())),
+            Some(_) if verb == "canary" && !from_source => {
+                return Err(Failure::NoAction("the version is already staged; give --key-argument to `stage`".into()));
+            }
+            given => given.unwrap_or(0),
+        };
         let change = match verb.as_str() {
             "stage" if from_source => {
                 if options.0.contains_key("--image") || options.0.contains_key("--sha256") {
@@ -323,7 +335,7 @@ mod unix {
                 let image = options.need("--image")?;
                 // The process has its own working directory.
                 let image = std::fs::canonicalize(image).map_err(|e| Failure::NoAction(format!("{image}: {e}")))?;
-                Some(Change::Stage { sha256, image })
+                Some(Change::Stage { sha256, image, key_argument })
             }
             "traffic" => {
                 let bps = basis_points(options.need("--percent")?);
@@ -379,7 +391,7 @@ mod unix {
             };
             let built = build_source(&options, &out)?;
             eprintln!("built {}", built.sha256);
-            let stage = Change::Stage { sha256: built.sha256, image: built.image };
+            let stage = Change::Stage { sha256: built.sha256, image: built.image, key_argument };
             if verb == "canary" {
                 if fleet {
                     match several(&clients, options.need("--cohort")?, &stage) {
@@ -589,6 +601,9 @@ mod unix {
             let seen = view(client, cohort)?;
             if is_rollback(change) && seen.canary && given.is_none_or(|g| g == seen.epoch) {
                 return apply(client, cohort, seen.epoch, &Change::CancelCanary);
+            }
+            if let Some(why) = seen.refuses(change) {
+                return Err(Failure::NoAction(why));
             }
             epoch = given.or(Some(seen.epoch));
         }

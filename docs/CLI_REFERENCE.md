@@ -49,6 +49,20 @@ atto-deploy stage --cohort Worker --source crew.atto --compiler atto-llvm
 
 Images are not signed. The digest shows that the process loaded what was built here, not who built it.
 
+## All actors of a customer together
+
+```sh
+atto-deploy stage   --cohort Cart --image v2.image --sha256 "$DIGEST" --key-argument 1
+atto-deploy canary  --cohort Cart --steps 1,10,50,100 --samples 500 --step-timeout 120
+```
+
+Normally each actor is chosen by itself. `--key-argument N` chooses by the Nth argument of the actor's constructor, counted from 1. If `Cart` is created with `init(String customer, int number)`, then `--key-argument 1` gives all carts of a customer the same version, and a percentage means customers.
+
+- It belongs to `stage`, and to `canary` with `--source`. It holds until the version is promoted or dropped; `inspect` shows it as `key`.
+- The argument must be an `int` or a `String`. Otherwise the process answers `INVALID_ARGUMENT`.
+- Every process chooses the same customers. With several `--socket` options, all processes must have the version staged with the same key.
+- It works for programs with general actors. The process needs a runtime that knows it (`rollout_key` in `inspect`); an older one is refused before anything changes.
+
 ## Automatic canary
 
 `atto-deploy canary --cohort C --steps 1,10,50,100 --samples 500 --step-timeout 120` starts a canary for a staged version. In each step the new version must handle `--samples` good messages before `--step-timeout` runs out. More than `--failures` failures (default 0) or a timeout rolls it back and drops it.
