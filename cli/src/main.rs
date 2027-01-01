@@ -9,6 +9,7 @@ Usage:
   atto-deploy build    --source FILE [--compiler NAME] [--out DIR]
   atto-deploy changed  --socket PATH --source FILE
   atto-deploy changed  --from FILE --source FILE
+  atto-deploy plan     --from FILE --source FILE
   atto-deploy inspect  --socket PATH
   atto-deploy stage    --socket PATH --cohort NAME --source FILE
   atto-deploy stage    --socket PATH --cohort NAME --image FILE --sha256 HEX
@@ -28,6 +29,10 @@ Usage:
             functions and constants that several types share. Changes nothing.
             `main` is the rest of the program, which only an ordinary release
             can replace
+  plan      print the steps in which the changed types can switch from the version
+            in --from to the one in --source, so that no message reaches a type
+            that cannot read it. Changes nothing. Exit status 1 if there is no
+            such order
   stage     load a new version next to the current one; it gets no traffic yet
   traffic   run the new version for N percent of the cohort's actors (0-100, up
             to two decimals)
@@ -155,10 +160,11 @@ fn main() -> ExitCode {
 #[cfg(unix)]
 mod unix {
     use super::USAGE;
-    use atto_deploy_core::build::{build, code, Built, Kind, Toolchain};
+    use atto_deploy_core::build::{build, code, describe, Built, Kind, Toolchain};
     use atto_deploy_core::changes::{compare, Code, State};
     use atto_deploy_core::control::{Change, Client, DrainPolicy, Error, OperationId, Reply};
     use atto_deploy_core::fleet::{argument_position, fitted, is_rollback, next, plan, Next, Progress, Step, View};
+    use atto_deploy_core::plan::{self, Messages};
     use atto_deploy_core::service;
     use atto_deploy_core::sign::{is_signature, Key as SigningKey};
     use std::collections::BTreeMap;
@@ -169,7 +175,7 @@ mod unix {
     use std::time::Duration;
 
     const RESENDS: u32 = 3;
-    const VERBS: [&str; 12] = ["keygen", "sign", "build", "changed", "inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt"];
+    const VERBS: [&str; 13] = ["keygen", "sign", "build", "changed", "plan", "inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt"];
 
     enum Failure {
         /// Bad arguments or an unreachable process: nothing changed.
@@ -277,7 +283,7 @@ mod unix {
                 "keygen" => &["--out", "--name"],
                 "sign" => &["--key", "--cohort", "--sha256"],
                 "build" => &["--source", "--compiler", "--out", "--upgrade-from"],
-                "changed" => &["--from", "--source", "--compiler"],
+                "changed" | "plan" => &["--from", "--source", "--compiler"],
                 "inspect" => &[],
                 "stage" => &["--cohort", "--epoch", "--key-argument", "--drain-policy", "--sign-with", "--signature", "--image", "--sha256", "--source", "--compiler", "--out", "--upgrade-from"],
                 "traffic" => &["--cohort", "--epoch", "--percent"],
@@ -290,7 +296,7 @@ mod unix {
             let (mut sockets, mut hosts) = (Vec::new(), Vec::new());
             let mut args = args.iter();
             while let Some(name) = args.next() {
-                let general = !["build", "keygen", "sign"].contains(&verb) && ["--socket", "--service", "--host", "--expect", "--timeout"].contains(&name.as_str());
+                let general = !["build", "plan", "keygen", "sign"].contains(&verb) && ["--socket", "--service", "--host", "--expect", "--timeout"].contains(&name.as_str());
                 if !general && !extra.contains(&name.as_str()) {
                     return Err(format!("'{verb}' does not take '{name}'"));
                 }
@@ -509,6 +515,36 @@ mod unix {
         Ok(Reply { code: 0, status: "OK".into(), fields })
     }
 
+    /// The steps in which the changed types can switch from one source to another.
+    fn order(options: &Options) -> Result<Reply, Failure> {
+        let (kind, compiler) = compiler(options)?;
+        let read = |name: &str| {
+            let file = options.need(name)?;
+            let text = describe(Path::new(file), kind, &compiler).map_err(Failure::NoAction)?;
+            let both = Code::of_source(&text).and_then(|code| Ok((code, Messages::parse(&text)?)));
+            both.map_err(|e| Failure::NoAction(format!("{file}: {e}")))
+        };
+        let ((old_code, old), (new_code, new)) = (read("--from")?, read("--source")?);
+        let found = compare(&[old_code], &new_code);
+        let named = |wanted: State| found.actors.iter().filter(move |a| a.1 == wanted).map(|a| a.0.clone());
+        let plan = match plan::plan(&old, &new, &named(State::Changed).collect()) {
+            Ok(plan) => plan,
+            Err(why) => return Err(Failure::Refused(Reply { code: 1, status: "NO_ORDER".into(), fields: vec![("reason".into(), why)] })),
+        };
+        let mut fields: Vec<(String, String)> = Vec::new();
+        for step in plan.steps {
+            fields.push(("step".into(), step.actors.join(",")));
+            fields.extend(step.no_canary.map(|why| ("no_canary".into(), why)));
+        }
+        fields.extend(plan.reasons.into_iter().map(|why| ("because".into(), why)));
+        fields.extend(named(State::Added).map(|name| ("added".into(), name)));
+        fields.extend(named(State::Removed).map(|name| ("removed".into(), name)));
+        if found.main == State::Changed {
+            eprintln!("warning: code outside the actors differs too. The steps count on the old one, which processes keep until an ordinary release");
+        }
+        Ok(Reply { code: 0, status: "OK".into(), fields })
+    }
+
     /// The compiler of programs with general actors.
     fn compiler(options: &Options) -> Result<(Kind, OsString), Failure> {
         match options.0.get("--compiler").map(String::as_str) {
@@ -550,6 +586,9 @@ mod unix {
                 return Err(Failure::NoAction("compare with --from, or with processes, not both".into()));
             }
             return changed(&options, None);
+        }
+        if verb == "plan" {
+            return order(&options);
         }
         if verb == "keygen" {
             return keygen(&options);

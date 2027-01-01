@@ -116,6 +116,11 @@ fn contained(work: &Path, source: &Path, upgrade_from: Option<&Path>, tools: &To
 
 /// The digest of each actor type's code in a program with general actors.
 pub fn code(source: &Path, kind: Kind, compiler: &OsString) -> Result<Code, String> {
+    Code::of_source(&describe(source, kind, compiler)?)
+}
+
+/// What the compiler says about the actor types of a program: `changes` and `plan` read it.
+pub fn describe(source: &Path, kind: Kind, compiler: &OsString) -> Result<String, String> {
     let verb = match kind {
         Kind::Contained => return Err("only programs with general actors have code digests".into()),
         Kind::Llvm => "--print-actor-code-v1",
@@ -125,7 +130,7 @@ pub fn code(source: &Path, kind: Kind, compiler: &OsString) -> Result<Code, Stri
     if !output.status.success() {
         return Err(format!("the compiler failed for {}:\n{}", source.display(), String::from_utf8_lossy(&output.stderr).trim()));
     }
-    Code::of_source(&String::from_utf8_lossy(&output.stdout))
+    String::from_utf8(output.stdout).map_err(|_| "the compiler printed something that is not text".into())
 }
 
 /// The same steps as atto-source.llvm's `scripts/build-actor-image.sh`.
