@@ -10,6 +10,9 @@ fn bad_requests_fail_closed() {
     for args in [
         &[][..],
         &["plan"],
+        &["plan", "--from", "/nonexistent.atto"],
+        &["plan", "--from", "/nonexistent.atto", "--source", "/nonexistent.atto"],
+        &["plan", "--from", "/x.atto", "--source", "/x.atto", "--socket", "/s"],
         &["apply"],
         &["--help", "apply"],
         &["apply", "--help"],
@@ -63,7 +66,7 @@ fn help_and_version_are_explicit() {
     let help = run(&["--help"]);
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("Exit status"));
-    for verb in ["build", "changed", "inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt", "keygen", "sign"] {
+    for verb in ["build", "changed", "plan", "inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt", "keygen", "sign"] {
         let out = run(&[verb, "--help"]);
         assert!(out.status.success(), "{verb}");
         assert_eq!(out.stdout, help.stdout, "{verb}");
@@ -179,6 +182,77 @@ fn both_compilers_build_general_actors() {
         assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
         fs::remove_file(image).unwrap();
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A stand-in for the compiler, which prints the file.
+#[cfg(unix)]
+#[test]
+fn plan_orders_what_changed() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("atto-plan-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let compiler = dir.join("llvm");
+    fs::write(&compiler, "#!/bin/sh\nset -e\n[ \"$1\" = --print-actor-code-v1 ]\ncat \"$2\"\n").unwrap();
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+    // `main` and the types, each with one character for its code, and then who takes and sends what.
+    let program = |name: &str, code: &[(&str, char)], rest: &[&str]| {
+        let mut text = String::new();
+        for (who, byte) in code {
+            let digest = byte.to_string().repeat(64);
+            text += &if *who == "main" { format!("main\t{digest}\n") } else { format!("actor\t{who}\t{digest}\n") };
+        }
+        text.extend(rest.iter().map(|line| line.replace(' ', "\t") + "\n"));
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let plan = |old: &str, new: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_atto-deploy")).args(["plan", "--from", old, "--source", new]).env("ATTO_LLVM", &compiler).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    let old = program(
+        "old",
+        &[("main", '0'), ("Cart", 'a'), ("Payment", 'b'), ("Log", 'c')],
+        &["takes Cart int", "takes Payment M{Pay{}}", "takes Log int", "sends - Cart int", "sends Cart Payment M{Pay{}}"],
+    );
+    let old = {
+        // An enum has a space in its name, which is no tab.
+        let text = fs::read_to_string(&old).unwrap().replace("M{", "enum M{");
+        fs::write(&old, text).unwrap();
+        old
+    };
+    let text = fs::read_to_string(&old).unwrap();
+    let version = |name: &str, changes: &[(&str, &str)]| {
+        let text = changes.iter().fold(text.clone(), |text, (from, to)| {
+            assert!(text.contains(from), "{from}");
+            text.replace(from, to)
+        });
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let digest = |byte: char| byte.to_string().repeat(64);
+    let (a, b, d, e) = (digest('a'), digest('b'), digest('d'), digest('e'));
+    let more = version("more", &[("M{Pay{}}", "M{Pay{},Refund{}}"), (&a, &d), (&b, &e)]);
+    let because = "because\tPayment before Cart: the old Payment cannot read M.Refund, which the new Cart sends\n";
+    assert_eq!(plan(&old, &more), (Some(0), format!("status\tOK\nstep\tPayment\nstep\tCart\n{because}"), String::new()));
+    // The way back is the other way round.
+    assert!(plan(&more, &old).1.starts_with("status\tOK\nstep\tCart\nstep\tPayment\nbecause\tCart before Payment: "));
+    assert_eq!(plan(&old, &old), (Some(0), "status\tOK\n".into(), String::new()));
+
+    // `main` keeps sending what the new version no longer takes.
+    let other = version("other", &[("takes\tCart\tint", "takes\tCart\tString"), ("sends\t-\tCart\tint", "sends\t-\tCart\tString"), (&a, &d), (&digest('0'), &digest('1'))]);
+    let (code, text, error) = plan(&old, &other);
+    let why = "the new Cart cannot read int, sent by code outside the actors, which keeps its old code";
+    assert_eq!((code, text), (Some(1), format!("status\tNO_ORDER\nreason\t{why}\n")));
+    assert!(error.contains(why), "{error}");
+
+    // Without the messages there is no order, rather than any order.
+    let silent = program("silent", &[("main", '0'), ("Cart", 'a')], &[]);
+    let (code, text, error) = plan(&silent, &silent);
+    assert_eq!((code, text.as_str()), (Some(2), ""));
+    assert!(error.contains("does not say what Cart receives"), "{error}");
     fs::remove_dir_all(dir).unwrap();
 }
 

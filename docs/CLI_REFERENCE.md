@@ -6,6 +6,7 @@
 |---|---|
 | `build --source FILE` | Compile an `.atto` actor; print the image, its digest and the manifest of its state layout |
 | `changed --source FILE` | Print [which actor types differ](#which-actors-changed) from what the processes run, or with `--from FILE` from an older source |
+| `plan --from FILE --source FILE` | Print [in which order](#in-which-order) the changed types can switch |
 | `inspect` | Show each cohort: epoch, traffic share, members, current and staged image |
 | `stage --cohort C --image FILE --sha256 HEX` | Load a new version next to the current one, without traffic |
 | `stage --cohort C --source FILE` | Build the version first, then load it |
@@ -83,7 +84,34 @@ Each `changed` type is a cohort to `stage`.
   ```
 
 - It works for programs of the LLVM and Cranelift compilers with general actors.
-- It does not say in which order to deploy types that send each other new messages.
+- `plan` says in which order to deploy types that send each other new messages.
+
+### In which order
+
+A type that sends a new message must not switch before the type that receives it. `plan` works the order out from both versions of the source, and talks to no process:
+
+```sh
+atto-deploy plan --from ../running/shop.atto --source shop.atto --compiler atto-cranelift
+```
+
+```text
+status	OK
+step	Payment
+step	Cart
+because	Payment before Cart: the old Payment cannot read PaymentRequest.Refund, which the new Cart sends
+```
+
+The Cranelift compiler says who sends what. The LLVM compiler does not do that yet, but both read the same programs, so the order also holds for processes that LLVM built.
+
+Deploy one step after the other, each until it is promoted and `inspect` shows `draining 0` for it. To go back, take the steps in reverse.
+
+- **`step A,B`:** these types send each other changed messages in both directions, so they can only switch together. `atto-deploy` cannot do that yet. Split the change into two releases: first let all of them receive the new messages, then send them.
+- **`no_canary`:** belongs to the step above it. While some actors of that step run the old version and some the new one, they could send each other messages that one of them cannot read. Use `traffic --percent 100` rather than a canary, and expect refused messages until the old actors are gone.
+- **`NO_ORDER` (exit status 1):** no order is safe, and `reason` says why. Usually the code outside the actors, which a running process keeps, still sends a message that the new version does not take.
+- `added` types arrive with the type that starts them. `removed` types keep running until their actors stop.
+- It looks at every send that the code of a type can reach, whether or not it ever runs. So an order can be stricter than needed.
+- It does not cover saved (`durable`) actors. It sees neither the messages that a host program sends them, nor what they send with `self.send`, nor what is still stored. For those, keep receiving the old messages until none is left.
+- The rules are in the specification, chapter 27 section 3.5.
 
 ### Tenants
 

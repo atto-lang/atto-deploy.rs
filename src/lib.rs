@@ -4,7 +4,8 @@
 //! The process applies every change; this crate only sends requests. The wire
 //! format is specified in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`.
 
-/// Rust deployment planning is not implemented yet.
+/// Planning which services and artifacts to deploy is not implemented in Rust yet. `plan`
+/// orders the actor types of one program.
 pub const RUST_PLANNER_AVAILABLE: bool = false;
 
 #[cfg(unix)]
@@ -15,6 +16,7 @@ pub mod changes;
 pub mod control;
 #[cfg(unix)]
 pub mod fleet;
+pub mod plan;
 #[cfg(unix)]
 pub mod service;
 #[cfg(unix)]
