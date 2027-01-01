@@ -32,6 +32,21 @@ atto-deploy canary --cohort pricing --source pricing.atto --steps 1,10,50,100 --
 - `--upgrade-from MANIFEST` names the manifest of the version in use. The compiler then refuses a version whose state layout cannot take over from it. Without it the process makes that check when the version is staged.
 - If anything fails to build, nothing is sent to a process.
 
+### Programs with general actors
+
+Programs compiled by `atto-llvm` or Cranelift have general actors: any number of actor types, each of which is a cohort with the type's name. Add `--compiler`:
+
+```sh
+export ATTO_LLVM=/opt/atto/bin/atto-llvm CLANG=clang-22
+atto-deploy stage --cohort Worker --source crew.atto --compiler atto-llvm
+```
+
+- `--compiler atto-llvm` runs `$ATTO_LLVM` (default `atto-llvm`), and `--compiler atto-cranelift` runs `$ATTO_CRANELIFT` (default `attoc-cranelift`). `$CLANG` links the image in both cases.
+- Either compiler will do, also for a program that the other one compiled.
+- FILE is the whole program, not one actor. `stage` changes only the type named by `--cohort`.
+- There is no manifest, so `--upgrade-from` is refused. The process compares the state and the messages when the version is staged.
+- The process must be linked with `ATTO_ACTOR_UPGRADE=1` and started with `--actor-control-socket`. Without `--compiler` the image is for a contained actor, and such a process refuses it.
+
 Images are not signed. The digest shows that the process loaded what was built here, not who built it.
 
 ## Automatic canary
@@ -68,7 +83,7 @@ atto-deploy stage --cohort pricing --image pricing.so --sha256 "$HEX" \
 - **`rollback`** does not wait for a machine that is gone before it changes the others.
 
 
-Limits: you list the processes yourself, LLVM backend only, Unix only, and an automatic canary covers one process. A promoted version survives a restart only if the process has a store; `inspect` shows `after_restart`, and `promote` prints a warning on stderr (exit status still 0) when a restart would run something else. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
+Limits: you list the processes yourself, native programs of the LLVM and Cranelift compilers only, Unix only, and an automatic canary covers one process. A promoted version survives a restart only if the process has a store; `inspect` shows `after_restart`, and `promote` prints a warning on stderr (exit status still 0) when a restart would run something else. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
 
 Current [launcher](https://github.com/atto-lang/atto-cli) route: `atto deploy plan INPUT.json` or `atto deploy plan --live INPUT.json`. The former delegates advisory planning to the topology extension; the latter reads an exact target/candidate descriptor and requests current inventory via the read-only planning API. ATTO_TOPOLOGY_CLI selects the extension; live mode uses ATTO_CONTROL_URL and ATTO_CONTROL_TOKEN. Neither is an apply operation. See [topology planner #38](https://github.com/atto-lang/atto-deploy-stack.rs/pull/38).
 

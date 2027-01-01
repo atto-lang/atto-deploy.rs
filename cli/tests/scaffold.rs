@@ -26,6 +26,8 @@ fn bad_requests_fail_closed() {
         &["build", "--source", "/nonexistent.atto", "--socket", "/s"],
         &["stage", "--socket", "/s", "--cohort", "c", "--source", "/x.atto", "--sha256", &sha],
         &["stage", "--socket", "/s", "--cohort", "c", "--image", "/bin/sh", "--sha256", &sha, "--out", "/tmp"],
+        &["build", "--source", "/x.atto", "--compiler", "gcc"],
+        &["stage", "--socket", "/s", "--cohort", "c", "--image", "/bin/sh", "--sha256", &sha, "--compiler", "atto-llvm"],
         &["canary", "--cohort", "c", "--steps", "10,50", "--samples", "5", "--step-timeout", "9"],
         &["canary", "--cohort", "c", "--steps", "50,10,100", "--samples", "5", "--step-timeout", "9"],
         &["canary", "--cohort", "c", "--steps", "10,100", "--samples", "0", "--step-timeout", "9"],
@@ -107,6 +109,60 @@ fn build_names_files_by_digest_and_leaves_nothing_after_a_failure() {
     let sha = "dc63f7ae082017b9dec2b9c1315f85c1d2bf1bbb1dfd550cf7d2eea48188e0ad";
     assert!(String::from_utf8_lossy(&done.stdout).contains(&format!("sha256\t{sha}\n")));
     assert_eq!(files(), [format!("pricing-{}.manifest", &sha[..12]), format!("pricing-{}.so", &sha[..12])]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Stand-ins again; atto-source.llvm's `tests/atto_deploy_general_actors_v1.mjs`
+/// deploys what the real compilers build.
+#[cfg(unix)]
+#[test]
+fn both_compilers_build_general_actors() {
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+    let dir = std::env::temp_dir().join(format!("atto-deploy-general-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let script = |name: &str, body: &str| {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -e\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    let llvm = script("llvm", r#"[ "$1 $3" = "--emit-nominal-llvm-v1 -o" ]; cat "$2" >"$4""#);
+    let cranelift = script("cranelift", r#"[ "$1" = emit-hosted-nominal-object-v1 ]; cat "$2""#);
+    // Takes the last file it is given, whether it compiles or links.
+    let clang = script("clang", r#"while [ "$1" != -o ]; do in="$1"; shift; done; cat "$in" >"$2""#);
+    let (crew, none, out) = (dir.join("crew.atto"), dir.join("none.atto"), dir.join("out"));
+    let tables = "oreslang_source_mail_actor_count_v1 oreslang_source_mail_actor_table_v1 atto_source_mail_contract_table_v1";
+    fs::write(&crew, tables).unwrap();
+    fs::write(&none, "no actors").unwrap();
+    fs::create_dir(&out).unwrap();
+    let build = |source: &Path, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_atto-deploy"))
+            .args(["build", "--source", source.to_str().unwrap(), "--out", out.to_str().unwrap()])
+            .args(extra)
+            .env("ATTO_LLVM", &llvm)
+            .env("ATTO_CRANELIFT", &cranelift)
+            .env("CLANG", &clang)
+            .output()
+            .unwrap()
+    };
+    for name in ["atto-llvm", "atto-cranelift"] {
+        let refused = build(&none, &["--compiler", name]);
+        assert_eq!(refused.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("has no general actors"));
+        let refused = build(&crew, &["--compiler", name, "--upgrade-from", none.to_str().unwrap()]);
+        assert_eq!(refused.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("not for general actors"));
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+
+        let done = build(&crew, &["--compiler", name]);
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        let reply = String::from_utf8(done.stdout).unwrap();
+        assert!(reply.contains("sha256\t") && !reply.contains("manifest"), "{reply}");
+        let image = reply.lines().find_map(|line| line.strip_prefix("image\t")).unwrap();
+        assert_eq!(fs::read_to_string(image).unwrap(), tables);
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+        fs::remove_file(image).unwrap();
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 
