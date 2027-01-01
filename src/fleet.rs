@@ -16,6 +16,10 @@ pub struct View {
     pub candidate: Option<Option<String>>,
     /// An automatic canary owns the routing.
     pub canary: bool,
+    /// The constructor argument that chooses the candidate's actors, or 0.
+    pub key_argument: u64,
+    /// The process can choose actors by a constructor argument.
+    pub knows_keys: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +39,18 @@ impl View {
             stable: image("stable"),
             candidate: image("candidate").map(|v| (v != "none").then_some(v)),
             canary: matches!(get("canary"), Some("running" | "rolling-back")),
+            key_argument: match get("key") {
+                None => 0,
+                Some(key) => key.strip_prefix("argument:").and_then(|n| n.parse().ok()).ok_or("the process chooses actors in a way that this command does not know")?,
+            },
+            knows_keys: inventory.get("rollout_key") == Some("1"),
         })
+    }
+
+    /// Why this process cannot take the change at all.
+    pub fn refuses(&self, change: &Change) -> Option<String> {
+        let keyed = matches!(change, Change::Stage { key_argument, .. } if *key_argument > 0);
+        (keyed && !self.knows_keys).then(|| "this process cannot choose actors by --key-argument; build it with a newer runtime".into())
     }
 }
 
@@ -54,6 +69,9 @@ pub fn plan(change: &Change, views: &[View]) -> Result<Vec<Step>, String> {
         // Each process would decide alone, and they could end up apart.
         return Err("only a held canary can run in several processes".into());
     }
+    if let Some(why) = views.iter().find_map(|v| v.refuses(change)) {
+        return Err(why);
+    }
     if views.iter().any(|v| v.canary) {
         return Err("an automatic canary is running; wait for it, or stop it with rollback".into());
     }
@@ -69,6 +87,16 @@ pub fn plan(change: &Change, views: &[View]) -> Result<Vec<Step>, String> {
     candidates.dedup();
     if candidates.len() > 1 {
         return Err("the processes have different new versions staged".into());
+    }
+    // With other keys, the same share would reach other customers. Dropping the
+    // version is the way out, so that stays possible.
+    let mut keys: Vec<u64> = views.iter().filter(|v| matches!(v.candidate, Some(Some(_)))).map(|v| v.key_argument).collect();
+    if let Change::Stage { key_argument, .. } = change {
+        keys.push(*key_argument);
+    }
+    keys.dedup();
+    if keys.len() > 1 && !matches!(change, Change::Abort) {
+        return Err("the new version is staged with another --key-argument; abort it first".into());
     }
     let candidate = candidates.first().copied();
     // A process that was already promoted runs the others' candidate.
@@ -193,12 +221,31 @@ mod tests {
 
     fn view(stable: &str, candidate: &str, bps: u32) -> View {
         let candidate = (!candidate.is_empty()).then(|| candidate.to_string());
-        View { epoch: 1, bps: Some(bps), stable: Some(stable.into()), candidate: Some(candidate), canary: false }
+        View { epoch: 1, bps: Some(bps), stable: Some(stable.into()), candidate: Some(candidate), canary: false, key_argument: 0, knows_keys: true }
     }
     fn stage(sha: &str) -> Change {
-        Change::Stage { sha256: sha.into(), image: "/i".into() }
+        Change::Stage { sha256: sha.into(), image: "/i".into(), key_argument: 0 }
     }
-    const LOST: View = View { epoch: 1, bps: None, stable: None, candidate: None, canary: false };
+    const LOST: View = View { epoch: 1, bps: None, stable: None, candidate: None, canary: false, key_argument: 0, knows_keys: true };
+
+    #[test]
+    fn all_processes_choose_by_the_same_key() {
+        let keyed = |key_argument| View { key_argument, ..view("a", "b", 0) };
+        let stage = |key_argument| Change::Stage { sha256: "b".into(), image: "/i".into(), key_argument };
+        assert_eq!(plan(&stage(1), &[keyed(1), view("a", "", 0)]).unwrap(), [Already, Run]);
+        for (change, views) in [
+            (stage(1), [keyed(2), view("a", "", 0)]),
+            (stage(0), [keyed(1), view("a", "", 0)]),
+            (stage(1), [view("a", "", 0), View { knows_keys: false, ..view("a", "", 0) }]),
+            (Change::Traffic { bps: 1 }, [keyed(1), keyed(0)]),
+            (Change::Traffic { bps: 1 }, [keyed(1), keyed(2)]),
+            (held(), [keyed(1), keyed(2)]),
+        ] {
+            assert!(plan(&change, &views).is_err(), "{change:?} {views:?}");
+        }
+        assert_eq!(plan(&Change::Abort, &[keyed(1), keyed(2)]).unwrap(), [Run, Run]);
+        assert_eq!(plan(&Change::Traffic { bps: 0 }, &[View { bps: Some(5), ..keyed(1) }, keyed(2)]).unwrap(), [Run, Already]);
+    }
 
     #[test]
     fn a_half_finished_change_is_finished_by_running_it_again() {
@@ -245,12 +292,17 @@ mod tests {
 
     #[test]
     fn reads_an_inventory() {
-        let text = |body: &str| Reply::parse(&format!("atto-deploy-control/1\t0\tOK\ncohort\tc\nepoch\t4\n{body}end\n")).unwrap();
+        let text = |body: &str| Reply::parse(&format!("atto-deploy-control/1\t0\tOK\nrollout_key\t1\ncohort\tc\nepoch\t4\n{body}end\n")).unwrap();
         let got = View::read(&text("candidate_bps\t0\nstable\thost\ncandidate\tnone\n"), "c").unwrap();
         assert_eq!(got, View { epoch: 4, ..view("host", "", 0) });
         let got = View::read(&text("candidate_bps\tunknown\nstable\tunknown\ncandidate\tunknown\n"), "c").unwrap();
         assert_eq!(got, View { epoch: 4, ..LOST });
+        let keyed = |key: &str| View::read(&text(&format!("candidate_bps\t0\nstable\ta\ncandidate\tb\nkey\t{key}\n")), "c");
+        assert_eq!(keyed("argument:2").unwrap(), View { epoch: 4, key_argument: 2, ..view("a", "b", 0) });
+        assert!(keyed("name:customer").is_err());
         assert!(View::read(&text(""), "other").is_err());
+        let older = Reply::parse("atto-deploy-control/1\t0\tOK\ncohort\tc\nepoch\t4\nend\n").unwrap();
+        assert!(!View::read(&older, "c").unwrap().knows_keys);
     }
 
     fn held() -> Change {
