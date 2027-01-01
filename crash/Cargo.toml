@@ -1,0 +1,14 @@
+[package]
+name = "atto-deploy-crash"
+version = "0.1.0"
+edition = "2021"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "atto-deploy-crash"
+path = "src/main.rs"
+
+[dependencies]
+atto-deploy-core = { path = ".." }
+sha2 = "0.10"

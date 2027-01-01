@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [workspace]
-members = ["cli"]
+members = ["cli", "crash"]
 resolver = "2"
 
 [dependencies]
