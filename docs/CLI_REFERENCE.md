@@ -91,7 +91,7 @@ Each `changed` type is a cohort to `stage`.
 A type that sends a new message must not switch before the type that receives it. `plan` works the order out from both versions of the source, and talks to no process:
 
 ```sh
-atto-deploy plan --from ../running/shop.atto --source shop.atto
+atto-deploy plan --from ../running/shop.atto --source shop.atto --compiler atto-cranelift
 ```
 
 ```text
@@ -100,6 +100,8 @@ step	Payment
 step	Cart
 because	Payment before Cart: the old Payment cannot read PaymentRequest.Refund, which the new Cart sends
 ```
+
+The Cranelift compiler says who sends what. The LLVM compiler does not do that yet, but both read the same programs, so the order also holds for processes that LLVM built.
 
 Deploy one step after the other, each until it is promoted and `inspect` shows `draining 0` for it. To go back, take the steps in reverse.
 
