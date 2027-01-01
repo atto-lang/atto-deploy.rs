@@ -7,6 +7,7 @@ atto-deploy: change the code of live actors and tenants in running Atto processe
 
 Usage:
   atto-deploy build    --source FILE [--compiler NAME] [--out DIR]
+  atto-deploy changed  --socket PATH --source FILE
   atto-deploy changed  --from FILE --source FILE
   atto-deploy inspect  --socket PATH
   atto-deploy stage    --socket PATH --cohort NAME --source FILE
@@ -22,10 +23,11 @@ Usage:
 
   build     compile an .atto actor and print the image, its digest and the
             manifest of its state layout
-  changed   compile two versions of a program with general actors and print which
-            actor types differ, also through functions and constants that they
-            share. Changes nothing. `main` is the rest of the program, which only
-            an ordinary release can replace
+  changed   print which actor types of a program with general actors differ from
+            what the processes run, or from an older source with --from. Counts
+            functions and constants that several types share. Changes nothing.
+            `main` is the rest of the program, which only an ordinary release
+            can replace
   stage     load a new version next to the current one; it gets no traffic yet
   traffic   run the new version for N percent of the cohort's actors (0-100, up
             to two decimals)
@@ -153,13 +155,14 @@ fn main() -> ExitCode {
 #[cfg(unix)]
 mod unix {
     use super::USAGE;
-    use atto_deploy_core::build::{build, changes, Built, Kind, Toolchain};
-    use atto_deploy_core::changes::State;
+    use atto_deploy_core::build::{build, code, Built, Kind, Toolchain};
+    use atto_deploy_core::changes::{compare, Code, State};
     use atto_deploy_core::control::{Change, Client, DrainPolicy, Error, OperationId, Reply};
     use atto_deploy_core::fleet::{argument_position, fitted, is_rollback, next, plan, Next, Progress, Step, View};
     use atto_deploy_core::service;
     use atto_deploy_core::sign::{is_signature, Key as SigningKey};
     use std::collections::BTreeMap;
+    use std::ffi::OsString;
     use std::os::unix::fs::DirBuilderExt;
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
@@ -274,7 +277,7 @@ mod unix {
                 "keygen" => &["--out", "--name"],
                 "sign" => &["--key", "--cohort", "--sha256"],
                 "build" => &["--source", "--compiler", "--out", "--upgrade-from"],
-                "changed" => &["--from", "--source"],
+                "changed" => &["--from", "--source", "--compiler"],
                 "inspect" => &[],
                 "stage" => &["--cohort", "--epoch", "--key-argument", "--drain-policy", "--sign-with", "--signature", "--image", "--sha256", "--source", "--compiler", "--out", "--upgrade-from"],
                 "traffic" => &["--cohort", "--epoch", "--percent"],
@@ -287,7 +290,7 @@ mod unix {
             let (mut sockets, mut hosts) = (Vec::new(), Vec::new());
             let mut args = args.iter();
             while let Some(name) = args.next() {
-                let general = !["build", "changed", "keygen", "sign"].contains(&verb) && ["--socket", "--service", "--host", "--expect", "--timeout"].contains(&name.as_str());
+                let general = !["build", "keygen", "sign"].contains(&verb) && ["--socket", "--service", "--host", "--expect", "--timeout"].contains(&name.as_str());
                 if !general && !extra.contains(&name.as_str()) {
                     return Err(format!("'{verb}' does not take '{name}'"));
                 }
@@ -468,14 +471,30 @@ mod unix {
         }
     }
 
-    fn tool(name: &str, default: &str) -> std::ffi::OsString {
+    fn tool(name: &str, default: &str) -> OsString {
         std::env::var_os(name).unwrap_or_else(|| default.into())
     }
 
-    fn changed(options: &Options) -> Result<Reply, Failure> {
-        let (old, new) = (options.need("--from")?, options.need("--source")?);
-        let work = Scratch::new()?;
-        let found = changes(Path::new(old), Path::new(new), &work.0, &tool("ATTO_LLVM", "atto-llvm")).map_err(Failure::NoAction)?;
+    /// The digests of `--source`, compared with another source or with what runs.
+    fn changed(options: &Options, clients: Option<&Clients>) -> Result<Reply, Failure> {
+        let (kind, compiler) = compiler(options)?;
+        let read = |file: &str| code(Path::new(file), kind, &compiler).map_err(Failure::NoAction);
+        let old = match clients {
+            None => vec![read(options.need("--from")?)?],
+            Some(clients) => {
+                let mut running = Vec::new();
+                for ((socket, _), reply) in clients.iter().zip(at_once(clients, |client| accept(client.inspect()?))) {
+                    let found = Code::running(&reply.inspect_err(|_| eprintln!("{socket}: cannot read what it runs"))?);
+                    let unknown = found.unknown();
+                    if !unknown.is_empty() {
+                        eprintln!("warning: {socket} does not tell what code it runs for {}; that counts as changed", unknown.join(", "));
+                    }
+                    running.push(found);
+                }
+                running
+            }
+        };
+        let found = compare(&old, &read(options.need("--source")?)?);
         let word = |state| match state {
             State::Changed => "changed",
             State::Unchanged => "unchanged",
@@ -484,18 +503,25 @@ mod unix {
         };
         let mut fields: Vec<_> = found.actors.iter().map(|(name, state)| (word(*state).to_string(), name.clone())).collect();
         fields.push(("main".into(), word(found.main).into()));
-        if found.main == State::Changed {
+        if found.main == State::Changed && old.iter().all(|o| o.main.is_some()) {
             eprintln!("warning: code outside the actors differs too; running processes keep the old one until an ordinary release");
         }
         Ok(Reply { code: 0, status: "OK".into(), fields })
     }
 
+    /// The compiler of programs with general actors.
+    fn compiler(options: &Options) -> Result<(Kind, OsString), Failure> {
+        match options.0.get("--compiler").map(String::as_str) {
+            None | Some("atto-llvm") => Ok((Kind::Llvm, tool("ATTO_LLVM", "atto-llvm"))),
+            Some("atto-cranelift") => Ok((Kind::Cranelift, tool("ATTO_CRANELIFT", "attoc-cranelift"))),
+            Some(other) => Err(Failure::NoAction(format!("--compiler is atto-llvm or atto-cranelift, not '{other}'"))),
+        }
+    }
+
     fn build_source(options: &Options, out: &Path) -> Result<Built, Failure> {
         let (kind, compiler) = match options.0.get("--compiler").map(String::as_str) {
             None => (Kind::Contained, tool("ATTOLANG_LLVMC", "oreslang-llvmc")),
-            Some("atto-llvm") => (Kind::Llvm, tool("ATTO_LLVM", "atto-llvm")),
-            Some("atto-cranelift") => (Kind::Cranelift, tool("ATTO_CRANELIFT", "attoc-cranelift")),
-            Some(other) => return Err(Failure::NoAction(format!("--compiler is atto-llvm or atto-cranelift, not '{other}'"))),
+            Some(_) => compiler(options)?,
         };
         let tools = Toolchain { kind, compiler, clang: tool("CLANG", "clang") };
         let old = options.0.get("--upgrade-from").map(Path::new);
@@ -519,8 +545,11 @@ mod unix {
         if verb == "build" {
             return Ok(built_reply(&build_source(&options, &out.unwrap_or_else(|| ".".into()))?));
         }
-        if verb == "changed" {
-            return changed(&options);
+        if verb == "changed" && options.0.contains_key("--from") {
+            if !options.1.is_empty() || options.0.contains_key("--service") {
+                return Err(Failure::NoAction("compare with --from, or with processes, not both".into()));
+            }
+            return changed(&options, None);
         }
         if verb == "keygen" {
             return keygen(&options);
@@ -638,6 +667,9 @@ mod unix {
             return Err(Failure::NoAction("--wait takes one --socket: a canary in several processes needs this command".into()));
         }
         let clients: Vec<_> = sockets.iter().map(|s| (s.as_str(), Client::to(s, timeout))).collect();
+        if verb == "changed" {
+            return changed(options, Some(&clients));
+        }
         // Kept until the process has loaded its own copy.
         let mut scratch = None;
         let mut change = change;

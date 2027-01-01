@@ -182,6 +182,80 @@ fn both_compilers_build_general_actors() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// Stand-ins for the compiler, which prints the file, and for processes.
+#[cfg(unix)]
+#[test]
+fn a_source_is_compared_with_what_processes_run() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    use std::{fs, path::Path};
+    let dir = std::path::PathBuf::from(format!("/tmp/atto-changed-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let script = |name: &str, verb: &str| {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -e\n[ \"$#\" = 2 ]; [ \"$1\" = {verb} ]\ncat \"$2\"\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    let (llvm, cranelift) = (script("llvm", "--print-actor-code-v1"), script("cranelift", "print-actor-code-v1"));
+    let hex = |byte: char| byte.to_string().repeat(64);
+    let source = |name: &str, cart: char, main: char| {
+        let path = dir.join(name);
+        fs::write(&path, format!("main\t{}\nactor\tCart\t{}\nactor\tLog\t{}\n", hex(main), hex(cart), hex('b'))).unwrap();
+        path
+    };
+    let process = |name: &str, reply: String| {
+        let path = dir.join(name);
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                assert_eq!(line, "atto-deploy-control/1\tinspect\n");
+                write!(stream, "atto-deploy-control/1\t0\tOK\npid\t7\n{reply}end\n").unwrap();
+            }
+        });
+        path
+    };
+    let cohort = |name: &str, code: char| format!("cohort\t{name}\nactor_type\t{name}\nstable\thost\ncandidate\tnone\nstable_code\t{}\n", hex(code));
+    let (v1, v2) = (source("v1.atto", 'a', '0'), source("v2.atto", 'c', '0'));
+    let both = process("both", format!("main_code\t{}\n{}{}", hex('0'), cohort("Cart", 'a'), cohort("Log", 'b')));
+    let newer = process("newer", format!("main_code\t{}\n{}{}", hex('0'), cohort("Cart", 'c'), cohort("Log", 'b')));
+    let older = process("older", "cohort\tCart\nactor_type\tCart\nstable\thost\ncohort\tLog\nactor_type\tLog\nstable\thost\n".into());
+    let changed = |source: &Path, more: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_atto-deploy"))
+            .args(["changed", "--source", source.to_str().unwrap()])
+            .args(more)
+            .env("ATTO_LLVM", &llvm)
+            .env("ATTO_CRANELIFT", &cranelift)
+            .env_remove("ATTO_DEPLOY_SOCKET")
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    let reply = |cart: &str, log: &str, main: &str| format!("status\tOK\n{cart}\tCart\n{log}\tLog\nmain\t{main}\n");
+    let [both, newer, older, old] = [&both, &newer, &older, &v1].map(|path| path.to_str().unwrap());
+
+    assert_eq!(changed(&v1, &["--socket", both]), (Some(0), reply("unchanged", "unchanged", "unchanged"), String::new()));
+    assert_eq!(changed(&v2, &["--socket", both]), (Some(0), reply("changed", "unchanged", "unchanged"), String::new()));
+    assert_eq!(changed(&v2, &["--from", old, "--compiler", "atto-cranelift"]), (Some(0), reply("changed", "unchanged", "unchanged"), String::new()));
+    assert_eq!(changed(&v2, &["--socket", both, "--socket", newer]).1, reply("changed", "unchanged", "unchanged"));
+    assert_eq!(changed(&v2, &["--socket", newer]).1, reply("unchanged", "unchanged", "unchanged"));
+    let (code, text, warning) = changed(&source("v3.atto", 'a', '1'), &["--socket", both]);
+    assert_eq!((code, text), (Some(0), reply("unchanged", "unchanged", "changed")));
+    assert!(warning.contains("ordinary release"), "{warning}");
+    // An older runtime does not tell, so nothing is called unchanged.
+    let (code, text, warning) = changed(&v1, &["--socket", older]);
+    assert_eq!((code, text), (Some(0), reply("changed", "changed", "changed")));
+    assert!(warning.contains("does not tell what code it runs for Cart, Log"), "{warning}");
+    for refused in [&[][..], &["--from", old, "--service", "shop"], &["--socket", "/nonexistent/s"], &["--socket", both, "--cohort", "Cart"]] {
+        let (code, text, _) = changed(&v1, refused);
+        assert_eq!((code, text.as_str()), (Some(2), ""), "{refused:?}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// Stand-ins for two processes. Both pass the only step, and then one fails just
 /// before it is released. Real timing cannot be made to do that on purpose; what
 /// real processes do is tested in atto-source.llvm.

@@ -5,7 +5,7 @@
 | Command | Effect |
 |---|---|
 | `build --source FILE` | Compile an `.atto` actor; print the image, its digest and the manifest of its state layout |
-| `changed --from FILE --source FILE` | Print [which actor types differ](#which-actors-changed) between two versions of a program |
+| `changed --source FILE` | Print [which actor types differ](#which-actors-changed) from what the processes run, or with `--from FILE` from an older source |
 | `inspect` | Show each cohort: epoch, traffic share, members, current and staged image |
 | `stage --cohort C --image FILE --sha256 HEX` | Load a new version next to the current one, without traffic |
 | `stage --cohort C --source FILE` | Build the version first, then load it |
@@ -54,11 +54,10 @@ The digest shows that the process loaded what was built here, not who allowed it
 
 ### Which actors changed
 
-`changed` compares two versions of a program with general actors, and talks to no process:
+`changed` compares a source with what processes run. It changes nothing:
 
 ```sh
-git worktree add ../running 3e0b7a1     # the commit that the processes run
-atto-deploy changed --from ../running/shop.atto --source shop.atto
+atto-deploy changed --service shop --source shop.atto --compiler atto-llvm
 ```
 
 ```text
@@ -71,11 +70,20 @@ main	unchanged
 
 Each `changed` type is a cohort to `stage`.
 
-- It compiles both with `$ATTO_LLVM` and compares everything that a type's code can reach: its own functions, shared ones, constants, state and messages. So a change in a shared function names every type that uses it. Comments, unused functions and names of functions do not count.
+- The compiler gives the code of each type a SHA-256 and writes it into programs and images. It covers everything that the code can reach: its own functions, shared ones, constants, state and messages. So a change in a shared function names every type that uses it. Comments, unused functions and names of functions do not count.
 - `main` is the code outside the actors. A running process keeps the old one, so if it changed you also need an ordinary release. `added` types need one too, if `main` is to start them.
-- **When in doubt it says `changed`.** If `main` grows, usually all types are named, because the compiler sizes their memory for the whole program. A new type in front of others also counts for those that start actors. What the tool cannot read is an error (exit status 2).
-- It answers for Cranelift programs too, if `atto-llvm` can compile them.
-- It does not know what a process runs, only what you give it as `--from`. It also does not say in which order to deploy types that send each other new messages.
+- **When in doubt it says `changed`.** If `main` grows, usually all types are named, because the compiler sizes their memory for the whole program. Types in another order also count for those that start actors.
+- Use the compiler that compiled the processes, in the same version. Another one may generate other code, and then types count as changed. The reverse also exists: a change that is only in the optimizer, the runtime or the linker is not seen.
+- With several processes, what differs in one of them is `changed`. Only the version in use counts, not a candidate.
+- A process that was built by an older compiler does not tell what code it runs. Its types all count as `changed`, and a warning says so. Compare two sources then: `--from` takes the one that was released.
+
+  ```sh
+  git worktree add ../running 3e0b7a1     # the commit that the processes run
+  atto-deploy changed --from ../running/shop.atto --source shop.atto
+  ```
+
+- It works for programs of the LLVM and Cranelift compilers with general actors.
+- It does not say in which order to deploy types that send each other new messages.
 
 ### Tenants
 
