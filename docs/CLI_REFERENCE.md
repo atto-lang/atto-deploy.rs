@@ -54,7 +54,7 @@ Images are not signed. The digest shows that the process loaded what was built h
 A process that runs tenants in VMs (`libtenantvm`) can offer the program that they run as a cohort. `inspect` then says `member_kind tenant`.
 
 - `--percent` and `--steps` count tenants. A tenant switches as a whole and keeps its state.
-- Use `--image` with a library from `atto-lower-guest`. `--source` and `--key-argument` are not for tenants.
+- Use `--image` with a library from `atto-lower-guest`. `--source`, `--key-argument` and `--drain-policy` are not for tenants.
 - A tenant that is in the middle of a turn switches when that ends. `on_candidate` counts those that have. Until all have, `promote` is refused.
 
 What has to fit, and how a host offers a program: atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`, "Tenants".
@@ -74,6 +74,23 @@ Normally each actor is chosen by itself. `--key-argument customer` chooses by th
 - The argument must be an `int` or a `String`.
 - Every process chooses the same customers. With several `--socket` options, all processes must have the version staged with the same key.
 - It works for programs with general actors. The process needs a runtime that knows it (`rollout_key` in `inspect`); an older one is refused before anything changes.
+
+## Actors that are still busy
+
+```sh
+atto-deploy stage --cohort Cart --image fix.image --sha256 "$DIGEST" --drain-policy cancel
+```
+
+An actor changes after its old work has ended: old messages that the new version cannot read and, if the state fields differ, the receives that have begun. A process waits `--actor-drain-ms` for that (30 seconds by default). `--drain-policy` says what happens then:
+
+- **`roll-back`**: the actor keeps its old code and all of its work. It counts as unhealthy.
+- **`cancel`**: its receives are cancelled, with their cleanup, and the old messages are lost, although their senders were told that they had arrived. Then it changes. The process writes what was lost to its standard error.
+
+Without the option, the process does what it was started with (`--actor-drain-policy`, and `roll-back` without that).
+
+- It belongs to `stage`, and to `canary` with `--source`. It holds for every move of this version, also back, until the version is promoted or dropped. `inspect` shows it as `drain`.
+- With several processes, all must have the version staged with the same policy.
+- It works for programs with general actors. The process needs a runtime that knows it (`drain_policy` in `inspect`); an older one is refused before anything changes.
 
 ## Automatic canary
 
@@ -150,6 +167,7 @@ Java and .NET programs have the same control socket, and the commands above work
 | Saved actors | Yes, also in NativeAOT programs | Yes |
 | `--source` | No, build the image first | No, build the image first |
 | `--key-argument` | Yes, for ordinary actors | No |
+| `--drain-policy` | No | No |
 
 Except for saved actors, .NET images need the JIT. How a program opens the socket: atto-source.net `docs/GENERAL_ACTOR_UPGRADE_V1.md` and `docs/DURABLE_KEYED_ACTORS_V1.md`, and atto-source.java #4230, #4245 and #4217.
 
