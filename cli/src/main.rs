@@ -6,7 +6,7 @@ const USAGE: &str = "\
 atto-deploy: change the code of live actors in running Atto processes
 
 Usage:
-  atto-deploy build    --source FILE [--out DIR]
+  atto-deploy build    --source FILE [--compiler NAME] [--out DIR]
   atto-deploy inspect  --socket PATH
   atto-deploy stage    --socket PATH --cohort NAME --source FILE
   atto-deploy stage    --socket PATH --cohort NAME --image FILE --sha256 HEX
@@ -41,10 +41,15 @@ Options:
   --source FILE    build this .atto file. Needs the LLVM compiler ($ATTOLANG_LLVMC,
                    default: oreslang-llvmc) and a clang that reads its output
                    ($CLANG, default: clang)
+  --compiler NAME  build a program with general actors, for a process that was
+                   itself compiled by one of these two. Either one will do:
+                     atto-llvm       ($ATTO_LLVM, default: atto-llvm)
+                     atto-cranelift  ($ATTO_CRANELIFT, default: attoc-cranelift)
   --out DIR        keep the built files there (build: default is this directory;
                    otherwise they are removed after the process has loaded them)
   --upgrade-from MANIFEST   manifest of the version in use: refuse to build a
-                   version whose state layout cannot take over from it
+                   version whose state layout cannot take over from it. Not
+                   with --compiler: the process checks that in `stage`
   --sha256 HEX     expected digest of FILE. Take it from your build record, not
                    from FILE itself
   --epoch N        refuse the change unless the cohort is at routing epoch N
@@ -90,7 +95,7 @@ fn main() -> ExitCode {
 #[cfg(unix)]
 mod unix {
     use super::USAGE;
-    use atto_deploy_core::build::{build, Built, Toolchain};
+    use atto_deploy_core::build::{build, Built, Kind, Toolchain};
     use atto_deploy_core::control::{Change, Client, Error, OperationId, Reply};
     use atto_deploy_core::fleet::{is_rollback, plan, Step, View};
     use std::collections::BTreeMap;
@@ -204,11 +209,11 @@ mod unix {
     impl Options {
         fn parse(verb: &str, args: &[String]) -> Result<Self, String> {
             let extra: &[&str] = match verb {
-                "build" => &["--source", "--out", "--upgrade-from"],
+                "build" => &["--source", "--compiler", "--out", "--upgrade-from"],
                 "inspect" => &[],
-                "stage" => &["--cohort", "--epoch", "--image", "--sha256", "--source", "--out", "--upgrade-from"],
+                "stage" => &["--cohort", "--epoch", "--image", "--sha256", "--source", "--compiler", "--out", "--upgrade-from"],
                 "traffic" => &["--cohort", "--epoch", "--percent"],
-                "canary" => &["--cohort", "--epoch", "--steps", "--samples", "--step-timeout", "--failures", "--wait", "--source", "--out", "--upgrade-from"],
+                "canary" => &["--cohort", "--epoch", "--steps", "--samples", "--step-timeout", "--failures", "--wait", "--source", "--compiler", "--out", "--upgrade-from"],
                 "rollback" | "promote" | "abort" => &["--cohort", "--epoch"],
                 "receipt" => &["--cohort", "--operation"],
                 _ => return Err(format!("unknown command '{verb}'")),
@@ -263,18 +268,24 @@ mod unix {
 
     fn build_source(options: &Options, out: &Path) -> Result<Built, Failure> {
         let tool = |name: &str, default: &str| std::env::var_os(name).unwrap_or_else(|| default.into());
-        let tools = Toolchain { compiler: tool("ATTOLANG_LLVMC", "oreslang-llvmc"), clang: tool("CLANG", "clang") };
+        let (kind, compiler) = match options.0.get("--compiler").map(String::as_str) {
+            None => (Kind::Contained, tool("ATTOLANG_LLVMC", "oreslang-llvmc")),
+            Some("atto-llvm") => (Kind::Llvm, tool("ATTO_LLVM", "atto-llvm")),
+            Some("atto-cranelift") => (Kind::Cranelift, tool("ATTO_CRANELIFT", "attoc-cranelift")),
+            Some(other) => return Err(Failure::NoAction(format!("--compiler is atto-llvm or atto-cranelift, not '{other}'"))),
+        };
+        let tools = Toolchain { kind, compiler, clang: tool("CLANG", "clang") };
         let old = options.0.get("--upgrade-from").map(Path::new);
         build(Path::new(options.need("--source")?), out, old, &tools).map_err(Failure::NoAction)
     }
 
     fn built_reply(built: &Built) -> Reply {
         let line = |key: &str, value: String| (key.to_string(), value);
-        let fields = vec![
+        let mut fields = vec![
             line("image", built.image.display().to_string()),
             line("sha256", built.sha256.clone()),
-            line("manifest", built.manifest.display().to_string()),
         ];
+        fields.extend(built.manifest.as_ref().map(|path| line("manifest", path.display().to_string())));
         Reply { code: 0, status: "OK".into(), fields }
     }
 
@@ -286,8 +297,8 @@ mod unix {
             return Ok(built_reply(&build_source(&options, &out.unwrap_or_else(|| ".".into()))?));
         }
         let from_source = options.0.contains_key("--source");
-        if !from_source && (out.is_some() || options.0.contains_key("--upgrade-from")) {
-            return Err(Failure::NoAction("--out and --upgrade-from need --source".into()));
+        if !from_source && ["--out", "--upgrade-from", "--compiler"].iter().any(|name| options.0.contains_key(*name)) {
+            return Err(Failure::NoAction("--out, --upgrade-from and --compiler need --source".into()));
         }
         let change = match verb.as_str() {
             "stage" if from_source => {

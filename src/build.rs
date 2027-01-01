@@ -1,6 +1,6 @@
 //! Compile one `.atto` actor into an image that a running process can load.
 //!
-//! Uses the LLVM backend's compiler for the IR and clang for the machine code.
+//! An Atto compiler does the code; clang links it.
 //! The digest is computed from the bytes that were just linked, so it is what a
 //! build record would say, not a claim about somebody else's file.
 
@@ -10,10 +10,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Which compiler `Toolchain::compiler` is. A program loads only images of the
+/// kind of actors it was compiled with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// `oreslang-llvmc`: one contained actor.
+    Contained,
+    /// `atto-llvm`: a program with general actors.
+    Llvm,
+    /// The Cranelift compiler, for the same programs as `Llvm`. Their images
+    /// run in programs of either compiler.
+    Cranelift,
+}
+
 pub struct Toolchain {
-    /// `oreslang-llvmc`
+    pub kind: Kind,
     pub compiler: OsString,
-    /// A clang that reads the compiler's LLVM IR.
+    /// Links the image. Must be able to read the compiler's LLVM IR, if it writes that.
     pub clang: OsString,
 }
 
@@ -21,8 +34,9 @@ pub struct Toolchain {
 pub struct Built {
     pub image: PathBuf,
     pub sha256: String,
-    /// The actor's state layout, for checking the next version against it.
-    pub manifest: PathBuf,
+    /// The actor's state layout, for checking the next version against it. For
+    /// general actors the image itself has it.
+    pub manifest: Option<PathBuf>,
 }
 
 /// Build `source` into `out`, which must exist. Files are named after the source
@@ -30,6 +44,9 @@ pub struct Built {
 /// the manifest of the version in use, the compiler refuses a state layout that
 /// cannot take over its actors.
 pub fn build(source: &Path, out: &Path, upgrade_from: Option<&Path>, tools: &Toolchain) -> Result<Built, String> {
+    if upgrade_from.is_some() && tools.kind != Kind::Contained {
+        return Err("--upgrade-from is not for general actors: the process compares their state when the version is staged".into());
+    }
     let stem = source.file_stem().and_then(|s| s.to_str()).ok_or("the source file has no usable name")?;
     let out = fs::canonicalize(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let source = fs::canonicalize(source).map_err(|e| format!("{}: {e}", source.display()))?;
@@ -40,9 +57,11 @@ pub fn build(source: &Path, out: &Path, upgrade_from: Option<&Path>, tools: &Too
     fs::create_dir(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     let result = build_in(&work, &source, old.as_deref(), tools).and_then(|sha256| {
         let named = |extension: &str| out.join(format!("{stem}-{}.{extension}", &sha256[..12]));
-        let built = Built { image: named("so"), manifest: named("manifest"), sha256: sha256.clone() };
+        let built = Built { image: named("so"), manifest: (tools.kind == Kind::Contained).then(|| named("manifest")), sha256: sha256.clone() };
         let keep = |from: &str, to: &Path| fs::rename(work.join(from), to).map_err(|e| format!("{}: {e}", to.display()));
-        keep(MANIFEST, &built.manifest)?;
+        if let Some(manifest) = &built.manifest {
+            keep(MANIFEST, manifest)?;
+        }
         keep(IMAGE, &built.image)?;
         Ok(built)
     });
@@ -52,9 +71,30 @@ pub fn build(source: &Path, out: &Path, upgrade_from: Option<&Path>, tools: &Too
 
 const IR: &str = "actor.ll";
 const MANIFEST: &str = "actor.manifest";
+const OBJECT: &str = "actor.o";
 const IMAGE: &str = "actor.so";
 
+/// What a program with general actors tells the process that loads it.
+const GENERAL_ACTORS: [&str; 3] =
+    ["oreslang_source_mail_actor_count_v1", "oreslang_source_mail_actor_table_v1", "atto_source_mail_contract_table_v1"];
+
 fn build_in(work: &Path, source: &Path, upgrade_from: Option<&Path>, tools: &Toolchain) -> Result<String, String> {
+    if tools.kind == Kind::Contained {
+        contained(work, source, upgrade_from, tools)?;
+    } else {
+        general(work, source, tools)?;
+    }
+    let bytes = fs::read(work.join(IMAGE)).map_err(|e| format!("clang wrote no image: {e}"))?;
+    if tools.kind != Kind::Contained {
+        let has = |name: &&str| bytes.windows(name.len()).any(|part| part == name.as_bytes());
+        if !GENERAL_ACTORS.iter().all(has) {
+            return Err(format!("{} has no general actors to load", source.display()));
+        }
+    }
+    Ok(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn contained(work: &Path, source: &Path, upgrade_from: Option<&Path>, tools: &Toolchain) -> Result<(), String> {
     let mut compile = Command::new(&tools.compiler);
     compile.arg("--target=host").arg(joined("--actor-state-manifest=", &work.join(MANIFEST)));
     if let Some(old) = upgrade_from {
@@ -70,10 +110,29 @@ fn build_in(work: &Path, source: &Path, upgrade_from: Option<&Path>, tools: &Too
     link.args(["-undefined", "dynamic_lookup"]);
     #[cfg(not(target_vendor = "apple"))]
     link.args(["-Wl,-Bsymbolic", "-Wl,--unresolved-symbols=ignore-all"]);
-    run(link.args(["-x", "ir", IR, "-o", IMAGE]), "clang")?;
+    run(link.args(["-x", "ir", IR, "-o", IMAGE]), "clang")
+}
 
-    let bytes = fs::read(work.join(IMAGE)).map_err(|e| format!("clang wrote no image: {e}"))?;
-    Ok(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+/// The same steps as atto-source.llvm's `scripts/build-actor-image.sh`.
+fn general(work: &Path, source: &Path, tools: &Toolchain) -> Result<(), String> {
+    let mut compile = Command::new(&tools.compiler);
+    if tools.kind == Kind::Cranelift {
+        let object = fs::File::create(work.join(OBJECT)).map_err(|e| format!("{}: {e}", work.display()))?;
+        run(compile.arg("emit-hosted-nominal-object-v1").arg(source).stdout(object), "the compiler")?;
+    } else {
+        run(compile.arg("--emit-nominal-llvm-v1").arg(source).arg("-o").arg(work.join(IR)), "the compiler")?;
+        let mut assemble = Command::new(&tools.clang);
+        assemble.current_dir(work).args(["-O2", "-fPIC", "-Wno-override-module", "-c", "-x", "ir", IR, "-o", OBJECT]);
+        run(&mut assemble, "clang")?;
+    }
+    let mut link = Command::new(&tools.clang);
+    link.current_dir(work);
+    #[cfg(target_vendor = "apple")]
+    link.args(["-bundle", "-undefined", "dynamic_lookup"]);
+    // Without -Bsymbolic the image's own calls would reach the program's code.
+    #[cfg(not(target_vendor = "apple"))]
+    link.args(["-shared", "-Wl,-Bsymbolic", "-Wl,-z,now"]);
+    run(link.args([OBJECT, "-o", IMAGE]), "clang")
 }
 
 fn joined(option: &str, path: &Path) -> OsString {
