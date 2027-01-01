@@ -9,4 +9,5 @@ members = ["cli", "crash"]
 resolver = "2"
 
 [dependencies]
+p256 = { version = "0.13", features = ["ecdsa", "pem"] }
 sha2 = "0.10"

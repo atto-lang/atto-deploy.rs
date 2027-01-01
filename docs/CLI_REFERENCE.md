@@ -14,6 +14,8 @@
 | `promote --cohort C` | Make the new version current; needs 100 percent |
 | `abort --cohort C` | Drop the new version; needs 0 percent |
 | `receipt --cohort C --operation ID` | Show what an earlier operation did |
+| `keygen --out FILE --name NAME` | Write a private key for signing, and print the line that a process needs to trust it |
+| `sign --key FILE --cohort C --sha256 HEX` | Print the signature of an image |
 
 All take `--socket PATH` (or `ATTO_DEPLOY_SOCKET`), or [`--service NAME`](#all-processes-of-a-service), and `--timeout SECS`. Changes also take `--epoch N`, which refuses the change if someone else has changed the routing since epoch N.
 
@@ -47,7 +49,7 @@ atto-deploy stage --cohort Worker --source crew.atto --compiler atto-llvm
 - There is no manifest, so `--upgrade-from` is refused. The process compares the state and the messages when the version is staged.
 - The process must be linked with `ATTO_ACTOR_UPGRADE=1` and started with `--actor-control-socket`. Without `--compiler` the image is for a contained actor, and such a process refuses it.
 
-Images are not signed. The digest shows that the process loaded what was built here, not who built it.
+The digest shows that the process loaded what was built here, not who allowed it. For that, [sign the image](#signed-images).
 
 ### Tenants
 
@@ -91,6 +93,23 @@ Without the option, the process does what it was started with (`--actor-drain-po
 - It belongs to `stage`, and to `canary` with `--source`. It holds for every move of this version, also back, until the version is promoted or dropped. `inspect` shows it as `drain`.
 - With several processes, all must have the version staged with the same policy.
 - It works for programs with general actors. The process needs a runtime that knows it (`drain_policy` in `inspect`); an older one is refused before anything changes.
+
+## Signed images
+
+A process can be given a file of trusted keys. It then takes only images that are signed with one of them.
+
+```sh
+atto-deploy keygen --out deploy.pem --name release-2027     # prints: trusted  p256 04d706... release-2027
+atto-deploy stage --cohort Cart --image v2.image --sha256 "$DIGEST" --sign-with deploy.pem
+```
+
+- **The trusted line** goes into the file that the process reads at its start. It is public. `deploy.pem` is the private key: it has no password, so keep it out of repositories and readable only for you. The command refuses a key file that others can read.
+- `--sign-with` belongs to `stage`, and to `canary` with `--source`. To sign on another machine, use `sign` there and `stage --signature HEX` here.
+- **One signature, one cohort.** It covers the digest and the name of the cohort. An image with several actor types needs one signature for each that you deploy.
+- **Processes without trusted keys** do not check signatures. The command then leaves the signature out and prints a warning. `inspect` shows `trusted_keys` for each cohort that checks them.
+- A key from OpenSSL works too: `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -pkeyopt ec_param_enc:named_curve`.
+
+**No runtime checks signatures yet.** The format, and which attacks it stops, are in atto-common-source `contracts/v1/hot-deploy/README.md`.
 
 ## Automatic canary
 

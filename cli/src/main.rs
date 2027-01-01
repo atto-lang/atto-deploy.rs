@@ -16,6 +16,8 @@ Usage:
   atto-deploy promote  --socket PATH --cohort NAME
   atto-deploy abort    --socket PATH --cohort NAME
   atto-deploy receipt  --socket PATH --cohort NAME --operation ID
+  atto-deploy keygen   --out FILE --name NAME
+  atto-deploy sign     --key FILE --cohort NAME --sha256 HEX
 
   build     compile an .atto actor and print the image, its digest and the
             manifest of its state layout
@@ -32,6 +34,11 @@ Usage:
             the process would not run it again after a restart
   abort     drop the new version; needs 0 percent
   receipt   show what an earlier operation did
+  keygen    write a new private key that signs images, and print the line with its
+            public key. A process that reads this line from a file of trusted keys
+            takes only images that are signed with one of them
+  sign      print the signature of an image for one cohort, to be used elsewhere
+            with --signature
 
 Options:
   --socket PATH    control socket of the process (default: $ATTO_DEPLOY_SOCKET).
@@ -58,6 +65,11 @@ Options:
                    with --compiler: the process checks that in `stage`
   --sha256 HEX     expected digest of FILE. Take it from your build record, not
                    from FILE itself
+  --sign-with FILE   sign the image for this cohort with this private key. For
+                   `stage`, and for `canary` with --source. `inspect` shows
+                   `trusted_keys` for a cohort that needs it
+  --signature HEX  the same with a signature that was made before. For `stage`
+                   with --image
   --key-argument NAME|N   choose the actors that try the new version by this argument
                    of their constructor, such as customer: actors with the same
                    value move together, in every process. It is an int or a String.
@@ -138,8 +150,9 @@ mod unix {
     use super::USAGE;
     use atto_deploy_core::build::{build, Built, Kind, Toolchain};
     use atto_deploy_core::control::{Change, Client, DrainPolicy, Error, OperationId, Reply};
-    use atto_deploy_core::fleet::{argument_position, is_rollback, next, plan, Next, Progress, Step, View};
+    use atto_deploy_core::fleet::{argument_position, fitted, is_rollback, next, plan, Next, Progress, Step, View};
     use atto_deploy_core::service;
+    use atto_deploy_core::sign::{is_signature, Key as SigningKey};
     use std::collections::BTreeMap;
     use std::os::unix::fs::DirBuilderExt;
     use std::path::{Path, PathBuf};
@@ -147,7 +160,7 @@ mod unix {
     use std::time::Duration;
 
     const RESENDS: u32 = 3;
-    const VERBS: [&str; 9] = ["build", "inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt"];
+    const VERBS: [&str; 11] = ["keygen", "sign", "build", "inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt"];
 
     enum Failure {
         /// Bad arguments or an unreachable process: nothing changed.
@@ -252,11 +265,13 @@ mod unix {
     impl Options {
         fn parse(verb: &str, args: &[String]) -> Result<Self, String> {
             let extra: &[&str] = match verb {
+                "keygen" => &["--out", "--name"],
+                "sign" => &["--key", "--cohort", "--sha256"],
                 "build" => &["--source", "--compiler", "--out", "--upgrade-from"],
                 "inspect" => &[],
-                "stage" => &["--cohort", "--epoch", "--key-argument", "--drain-policy", "--image", "--sha256", "--source", "--compiler", "--out", "--upgrade-from"],
+                "stage" => &["--cohort", "--epoch", "--key-argument", "--drain-policy", "--sign-with", "--signature", "--image", "--sha256", "--source", "--compiler", "--out", "--upgrade-from"],
                 "traffic" => &["--cohort", "--epoch", "--percent"],
-                "canary" => &["--cohort", "--epoch", "--key-argument", "--drain-policy", "--steps", "--samples", "--step-timeout", "--failures", "--wait", "--source", "--compiler", "--out", "--upgrade-from"],
+                "canary" => &["--cohort", "--epoch", "--key-argument", "--drain-policy", "--sign-with", "--steps", "--samples", "--step-timeout", "--failures", "--wait", "--source", "--compiler", "--out", "--upgrade-from"],
                 "rollback" | "promote" | "abort" => &["--cohort", "--epoch"],
                 "receipt" => &["--cohort", "--operation"],
                 _ => return Err(format!("unknown command '{verb}'")),
@@ -265,7 +280,7 @@ mod unix {
             let (mut sockets, mut hosts) = (Vec::new(), Vec::new());
             let mut args = args.iter();
             while let Some(name) = args.next() {
-                let general = verb != "build" && ["--socket", "--service", "--host", "--expect", "--timeout"].contains(&name.as_str());
+                let general = !["build", "keygen", "sign"].contains(&verb) && ["--socket", "--service", "--host", "--expect", "--timeout"].contains(&name.as_str());
                 if !general && !extra.contains(&name.as_str()) {
                     return Err(format!("'{verb}' does not take '{name}'"));
                 }
@@ -339,6 +354,51 @@ mod unix {
     fn drain_policy(options: &Options) -> Result<DrainPolicy, Failure> {
         let Some(given) = options.0.get("--drain-policy") else { return Ok(DrainPolicy::Process) };
         DrainPolicy::parse(given).ok_or_else(|| Failure::NoAction("--drain-policy is roll-back or cancel".into()))
+    }
+
+    fn digest(options: &Options) -> Result<String, Failure> {
+        let sha256 = options.need("--sha256")?.to_ascii_lowercase();
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Failure::NoAction("--sha256 needs 64 hexadecimal digits".into()));
+        }
+        Ok(sha256)
+    }
+
+    fn line(key: &str, value: String) -> Reply {
+        Reply { code: 0, status: "OK".into(), fields: vec![(key.into(), value)] }
+    }
+
+    fn keygen(options: &Options) -> Result<Reply, Failure> {
+        let name = options.need("--name")?;
+        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c.is_control()) {
+            return Err(Failure::NoAction("--name is one word, such as release-2027".into()));
+        }
+        let key = SigningKey::create(Path::new(options.need("--out")?)).map_err(Failure::NoAction)?;
+        eprintln!("keep the private key out of repositories, and put the trusted line in the file that the process reads");
+        Ok(line("trusted", key.trusted_line(name)))
+    }
+
+    /// Who allows this image, if the operator says so.
+    fn signature(options: &Options, key: Option<&SigningKey>, sha256: &str) -> Result<Option<String>, Failure> {
+        match (key, options.0.get("--signature")) {
+            (Some(_), Some(_)) => Err(Failure::NoAction("give --sign-with or --signature, not both".into())),
+            (Some(key), None) => Ok(Some(key.sign(sha256, options.need("--cohort")?))),
+            (None, Some(given)) if !is_signature(given) => Err(Failure::NoAction("--signature needs 128 lower-case hexadecimal digits".into())),
+            (None, given) => Ok(given.cloned()),
+        }
+    }
+
+    fn signing_key(options: &Options, name: &str) -> Result<Option<SigningKey>, Failure> {
+        options.0.get(name).map(|path| SigningKey::read(Path::new(path)).map_err(Failure::NoAction)).transpose()
+    }
+
+    /// The change for one process. It says so if that process checks no signatures.
+    fn fit(change: &Change, seen: &View, socket: &str) -> Change {
+        let (change, left_out) = fitted(change, seen);
+        if left_out {
+            eprintln!("warning: {socket} trusts no keys, so the signature is not sent and nobody checks it there");
+        }
+        change
     }
 
     fn count(processes: usize) -> String {
@@ -431,14 +491,22 @@ mod unix {
         if verb == "build" {
             return Ok(built_reply(&build_source(&options, &out.unwrap_or_else(|| ".".into()))?));
         }
+        if verb == "keygen" {
+            return keygen(&options);
+        }
+        if verb == "sign" {
+            let key = signing_key(&options, "--key")?.ok_or_else(|| Failure::NoAction("--key is required".into()))?;
+            return Ok(line("signature", key.sign(&digest(&options)?, options.need("--cohort")?)));
+        }
         let from_source = options.0.contains_key("--source");
         if !from_source && ["--out", "--upgrade-from", "--compiler"].iter().any(|name| options.0.contains_key(*name)) {
             return Err(Failure::NoAction("--out, --upgrade-from and --compiler need --source".into()));
         }
         let key = Key::read(&options)?;
         let drain = drain_policy(&options)?;
+        let signer = signing_key(&options, "--sign-with")?;
         if verb == "canary" && !from_source {
-            if let Some(name) = ["--key-argument", "--drain-policy"].iter().find(|name| options.0.contains_key(**name)) {
+            if let Some(name) = ["--key-argument", "--drain-policy", "--sign-with"].iter().find(|name| options.0.contains_key(**name)) {
                 return Err(Failure::NoAction(format!("the version is already staged; give {name} to `stage`")));
             }
         }
@@ -447,17 +515,18 @@ mod unix {
                 if options.0.contains_key("--image") || options.0.contains_key("--sha256") {
                     return Err(Failure::NoAction("give --source, or --image with --sha256".into()));
                 }
+                if options.0.contains_key("--signature") {
+                    return Err(Failure::NoAction("--signature belongs to an image that exists; use --sign-with with --source".into()));
+                }
                 None
             }
             "stage" => {
-                let sha256 = options.need("--sha256")?.to_ascii_lowercase();
-                if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err(Failure::NoAction("--sha256 needs 64 hexadecimal digits".into()));
-                }
+                let sha256 = digest(&options)?;
                 let image = options.need("--image")?;
                 // The process has its own working directory.
                 let image = std::fs::canonicalize(image).map_err(|e| Failure::NoAction(format!("{image}: {e}")))?;
-                Some(Change::Stage { sha256, image, key_argument: 0, drain }) // the key is set below, when the processes are known
+                let signature = signature(&options, signer.as_ref(), &sha256)?;
+                Some(Change::Stage { sha256, image, key_argument: 0, drain, signature }) // the key is set below, when the processes are known
             }
             "traffic" => {
                 let bps = basis_points(options.need("--percent")?);
@@ -564,7 +633,8 @@ mod unix {
             eprintln!("built {}", built.sha256);
             // Another version may have been promoted during the build.
             let key_argument = position()?;
-            let stage = Change::Stage { sha256: built.sha256, image: built.image, key_argument, drain: drain_policy(options)? };
+            let signature = signature(options, signing_key(options, "--sign-with")?.as_ref(), &built.sha256)?;
+            let stage = Change::Stage { signature, sha256: built.sha256, image: built.image, key_argument, drain: drain_policy(options)? };
             if verb == "canary" {
                 if fleet {
                     match several(&clients, options.need("--cohort")?, &stage) {
@@ -784,18 +854,20 @@ mod unix {
         };
         let given = options.number("--epoch")?;
         let mut epoch = given;
-        if given.is_none() || is_rollback(change) {
+        let mut change = change.clone();
+        if given.is_none() || is_rollback(&change) || matches!(change, Change::Stage { .. }) {
             let seen = view(client, cohort)?;
-            if is_rollback(change) && seen.canary && given.is_none_or(|g| g == seen.epoch) {
+            if is_rollback(&change) && seen.canary && given.is_none_or(|g| g == seen.epoch) {
                 return apply(client, cohort, seen.epoch, &Change::CancelCanary);
             }
-            if let Some(why) = seen.refuses(change) {
+            if let Some(why) = seen.refuses(&change) {
                 return Err(Failure::NoAction(why));
             }
+            change = fit(&change, &seen, "this process");
             epoch = given.or(Some(seen.epoch));
         }
-        let started = apply(client, cohort, epoch.expect("set above"), change)?;
-        match (change, options.number("--wait")?) {
+        let started = apply(client, cohort, epoch.expect("set above"), &change)?;
+        match (&change, options.number("--wait")?) {
             (Change::Canary { .. }, Some(0)) => Ok(started),
             (Change::Canary { .. }, limit) => watch(client, cohort, limit.map(Duration::from_secs)),
             _ => Ok(started),
@@ -933,10 +1005,10 @@ mod unix {
             }
             let steps = plan(change, &views).map_err(Failure::NoAction)?;
             let mut results = Vec::new();
-            for (((_, client), seen), step) in clients.iter().zip(&views).zip(steps) {
+            for (((socket, client), seen), step) in clients.iter().zip(&views).zip(steps) {
                 results.push(match step {
                     Step::Already => Ok(None),
-                    Step::Run => apply(client, cohort, seen.epoch, change).map(Some),
+                    Step::Run => apply(client, cohort, seen.epoch, &fit(change, seen, socket)).map(Some),
                 });
                 if results.last().is_some_and(Result::is_err) {
                     break;

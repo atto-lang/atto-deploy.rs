@@ -16,4 +16,6 @@ pub mod fleet;
 #[cfg(unix)]
 pub mod service;
 #[cfg(unix)]
+pub mod sign;
+#[cfg(unix)]
 pub mod ssh;

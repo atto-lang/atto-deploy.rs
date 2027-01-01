@@ -24,6 +24,8 @@ pub struct View {
     pub drain: DrainPolicy,
     /// The process can take a drain policy for one deploy.
     pub knows_drain: bool,
+    /// How many keys the process trusts for this cohort. 0: it checks no signatures.
+    pub trusted_keys: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,18 +55,33 @@ impl View {
                 Some(policy) => DrainPolicy::parse(policy).ok_or("the process has a drain policy that this command does not know")?,
             },
             knows_drain: inventory.get("drain_policy") == Some("1"),
+            trusted_keys: get("trusted_keys").map_or(Ok(0), str::parse).map_err(|_| "the process did not say how many keys it trusts")?,
         })
     }
 
     /// Why this process cannot take the change at all.
     pub fn refuses(&self, change: &Change) -> Option<String> {
-        let Change::Stage { key_argument, drain, .. } = change else { return None };
+        let Change::Stage { key_argument, drain, signature, .. } = change else { return None };
+        if self.trusted_keys > 0 && signature.is_none() {
+            return Some("this process takes only signed images; give --sign-with or --signature".into());
+        }
         if *key_argument > 0 && !self.knows_keys {
             return Some("this process cannot choose actors by --key-argument; build it with a newer runtime".into());
         }
         (*drain != DrainPolicy::Process && !self.knows_drain)
             .then(|| "this process cannot take a --drain-policy; start it with --actor-drain-policy, or build it with a newer runtime".into())
     }
+}
+
+/// The change as this process takes it. One that checks no signatures refuses
+/// them, so that nobody believes they were checked. True if one was left out.
+pub fn fitted(change: &Change, view: &View) -> (Change, bool) {
+    let mut change = change.clone();
+    let left_out = match &mut change {
+        Change::Stage { signature, .. } if view.trusted_keys == 0 => signature.take().is_some(),
+        _ => false,
+    };
+    (change, left_out)
 }
 
 /// The position, counted from 1, of the constructor argument called `name`, from
@@ -266,17 +283,17 @@ mod tests {
 
     fn view(stable: &str, candidate: &str, bps: u32) -> View {
         let candidate = (!candidate.is_empty()).then(|| candidate.to_string());
-        View { epoch: 1, bps: Some(bps), stable: Some(stable.into()), candidate: Some(candidate), canary: false, key_argument: 0, knows_keys: true, drain: DrainPolicy::Process, knows_drain: true }
+        View { epoch: 1, bps: Some(bps), stable: Some(stable.into()), candidate: Some(candidate), canary: false, key_argument: 0, knows_keys: true, drain: DrainPolicy::Process, knows_drain: true, trusted_keys: 0 }
     }
     fn stage(sha: &str) -> Change {
-        Change::Stage { sha256: sha.into(), image: "/i".into(), key_argument: 0, drain: DrainPolicy::Process }
+        Change::Stage { sha256: sha.into(), image: "/i".into(), key_argument: 0, drain: DrainPolicy::Process, signature: None }
     }
-    const LOST: View = View { epoch: 1, bps: None, stable: None, candidate: None, canary: false, key_argument: 0, knows_keys: true, drain: DrainPolicy::Process, knows_drain: true };
+    const LOST: View = View { epoch: 1, bps: None, stable: None, candidate: None, canary: false, key_argument: 0, knows_keys: true, drain: DrainPolicy::Process, knows_drain: true, trusted_keys: 0 };
 
     #[test]
     fn all_processes_choose_by_the_same_key() {
         let keyed = |key_argument| View { key_argument, ..view("a", "b", 0) };
-        let stage = |key_argument| Change::Stage { sha256: "b".into(), image: "/i".into(), key_argument, drain: DrainPolicy::Process };
+        let stage = |key_argument| Change::Stage { sha256: "b".into(), image: "/i".into(), key_argument, drain: DrainPolicy::Process, signature: None };
         assert_eq!(plan(&stage(1), &[keyed(1), view("a", "", 0)]).unwrap(), [Already, Run]);
         for (change, views) in [
             (stage(1), [keyed(2), view("a", "", 0)]),
@@ -296,7 +313,7 @@ mod tests {
     fn all_processes_treat_late_actors_the_same() {
         use DrainPolicy::{Cancel, Process, RollBack};
         let staged = |drain| View { drain, ..view("a", "b", 0) };
-        let stage = |drain| Change::Stage { sha256: "b".into(), image: "/i".into(), key_argument: 0, drain };
+        let stage = |drain| Change::Stage { sha256: "b".into(), image: "/i".into(), key_argument: 0, drain, signature: None };
         let old = View { knows_drain: false, ..view("a", "", 0) };
         assert_eq!(plan(&stage(Cancel), &[staged(Cancel), view("a", "", 0)]).unwrap(), [Already, Run]);
         assert_eq!(plan(&stage(Process), &[view("a", "", 0), old.clone()]).unwrap(), [Run, Run]);
