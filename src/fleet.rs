@@ -54,6 +54,29 @@ impl View {
     }
 }
 
+/// The position, counted from 1, of the constructor argument called `name`, from
+/// the `inspect` reply of each process. Names are resolved here and not in the
+/// process, so every process is told the same position or none is asked.
+pub fn argument_position(name: &str, cohort: &str, inventories: &[Reply]) -> Result<u64, String> {
+    let mut agreed = None;
+    for inventory in inventories {
+        let fields = inventory.cohort(cohort).ok_or_else(|| format!("no cohort named '{cohort}'"))?;
+        let arguments = fields.iter().find(|(key, _)| key == "arguments").map(|(_, list)| list.as_str());
+        let arguments = arguments.ok_or("this process does not tell the names of constructor arguments; give the position, such as --key-argument 1, or build it with a newer compiler")?;
+        let found = arguments.split(',').filter_map(|each| each.split_once(':')).zip(1..).find(|((each, _), _)| *each == name);
+        let Some(((_, kind), position)) = found else {
+            return Err(format!("the constructor of '{cohort}' has no argument '{name}'; its arguments: {arguments}"));
+        };
+        if !["int", "String"].contains(&kind) {
+            return Err(format!("argument '{name}' of '{cohort}' is neither an int nor a String"));
+        }
+        if *agreed.get_or_insert(position) != position {
+            return Err(format!("argument '{name}' of '{cohort}' has different positions in these processes"));
+        }
+    }
+    agreed.ok_or_else(|| "no process".into())
+}
+
 /// Going back must not wait for agreement between the processes.
 pub fn is_rollback(change: &Change) -> bool {
     matches!(change, Change::Traffic { bps: 0 })
@@ -245,6 +268,27 @@ mod tests {
         }
         assert_eq!(plan(&Change::Abort, &[keyed(1), keyed(2)]).unwrap(), [Run, Run]);
         assert_eq!(plan(&Change::Traffic { bps: 0 }, &[View { bps: Some(5), ..keyed(1) }, keyed(2)]).unwrap(), [Run, Already]);
+    }
+
+    #[test]
+    fn a_name_becomes_one_position_in_every_process() {
+        let told = |lines: &str| Reply::parse(&format!("atto-deploy-control/1\t0\tOK\ncohort\tother\narguments\tx:int\ncohort\tc\n{lines}end\n")).unwrap();
+        let two = told("arguments\tcustomer:String,number:int,list:other\n");
+        let find = |name: &str, processes: &[Reply]| argument_position(name, "c", processes);
+        assert_eq!(find("customer", &[two.clone(), two.clone()]), Ok(1));
+        assert_eq!(find("number", &[two.clone(), told("arguments\tid:int,number:int\n")]), Ok(2));
+        for (name, processes) in [
+            ("x", vec![two.clone()]),
+            ("list", vec![two.clone()]),
+            ("Customer", vec![two.clone()]),
+            ("none", vec![told("arguments\tnone\n")]),
+            ("customer", vec![two.clone(), told("")]),
+            ("customer", vec![two.clone(), told("arguments\tnumber:int,customer:String\n")]),
+            ("customer", vec![]),
+        ] {
+            assert!(find(name, &processes).is_err(), "{name} {processes:?}");
+        }
+        assert!(argument_position("customer", "d", &[two]).is_err());
     }
 
     #[test]
