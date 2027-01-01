@@ -83,12 +83,14 @@ Normally each actor is chosen by itself. `--key-argument customer` chooses by th
 atto-deploy stage --cohort Cart --image fix.image --sha256 "$DIGEST" --drain-policy cancel
 ```
 
-An actor changes after its old work has ended: old messages that the new version cannot read and, if the state fields differ, the receives that have begun. A process waits `--actor-drain-ms` for that (30 seconds by default). `--drain-policy` says what happens then:
+An actor changes after its old work has ended: the receives that have begun, with their tasks, and old messages that the new version cannot read. New messages wait meanwhile. A process waits `--actor-drain-ms` for that (30 seconds by default). `--drain-policy` says what happens then:
 
-- **`roll-back`**: the actor keeps its old code and all of its work. It counts as unhealthy.
+- **`roll-back`**: the actor keeps its old code and all of its work. It counts as unhealthy. An actor that always has an open receive, for example one that waits for the next event in a loop, never changes this way.
 - **`cancel`**: its receives are cancelled, with their cleanup, and the old messages are lost, although their senders were told that they had arrived. Then it changes. `inspect` counts both, see below.
 
 Without the option, the process does what it was started with (`--actor-drain-policy`, and `roll-back` without that).
+
+A program that was built with an older runtime, from before atto-source.llvm #2894 (2027-01-01), waits for receives only if the state fields differ.
 
 `inspect` shows how it goes:
 
@@ -119,7 +121,7 @@ atto-deploy stage --cohort Cart --image v2.image --sha256 "$DIGEST" --sign-with 
 - **Processes without trusted keys** do not check signatures. The command then leaves the signature out and prints a warning. `inspect` shows `trusted_keys` for each cohort that checks them.
 - A key from OpenSSL works too: `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -pkeyopt ec_param_enc:named_curve`.
 
-**No runtime checks signatures yet.** The format, and which attacks it stops, are in atto-common-source `contracts/v1/hot-deploy/README.md`.
+Programs with general actors, from the LLVM and the Cranelift compiler, take the file with `--actor-control-trust FILE` next to `--actor-control-socket` or `--actor-control-service`. Only its owner may be able to write it. **.NET and Java do not check signatures yet.** The format, and which attacks it stops, are in atto-common-source `contracts/v1/hot-deploy/README.md`.
 
 ## Automatic canary
 
