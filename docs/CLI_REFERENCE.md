@@ -15,7 +15,7 @@
 | `abort --cohort C` | Drop the new version; needs 0 percent |
 | `receipt --cohort C --operation ID` | Show what an earlier operation did |
 
-All take `--socket PATH` (or `ATTO_DEPLOY_SOCKET`) and `--timeout SECS`. Changes also take `--epoch N`, which refuses the change if someone else has changed the routing since epoch N.
+All take `--socket PATH` (or `ATTO_DEPLOY_SOCKET`), or [`--service NAME`](#all-processes-of-a-service), and `--timeout SECS`. Changes also take `--epoch N`, which refuses the change if someone else has changed the routing since epoch N.
 
 Exit status: 0 done; 1 refused by the process; 2 bad arguments or process unreachable, nothing changed; 3 no reply, so the change may have run. In case 3 use `receipt` with the operation ID printed on stderr. With several processes there is also 4: some have the change and some do not.
 
@@ -89,6 +89,28 @@ Repeat `--socket` to change several processes, on one machine or several:
 
 `--epoch` and `receipt` take one process.
 
+## All processes of a service
+
+```sh
+pricing --actor-control-service pricing --          # how each process is started
+
+atto-deploy canary --service pricing --host web1 --host web2 --expect 6 \
+  --cohort Cart --source cart.atto --compiler atto-llvm --steps 1,10,50,100 --samples 500 --step-timeout 120
+```
+
+`--service NAME` finds the processes that were started under that name, so you do not list their sockets. They are then changed as described above.
+
+- **Where.** On this machine, or with `--host` on the named machines instead, through `ssh` as [below](#other-machines). Only processes of the user you log in as are found.
+- **Every machine must answer** and have at least one process. Otherwise nothing changes. `inspect` shows the processes it can find and ends with status 2.
+- **`--expect N`** refuses the change unless exactly N processes are found. Use it if a missing process would matter: one that is not running cannot be noticed otherwise.
+- **Processes that start meanwhile** are looked for when the change is done. The exit status is then 4; run the same command again.
+- **`rollback`** goes to all processes that can be found. If a machine does not answer, or the number differs from `--expect`, it says so and ends with status 4.
+- **After a crash** the process's socket stays until another process of the service starts, and changes are refused until then. If none will start, delete the file that the message names.
+- **Output.** `inspect` prints a `process` line before each process, also if there is only one.
+- **Directory.** `$ATTO_DEPLOY_DIR`, or `/tmp/atto-deploy-UID`. If you set the variable here, it is used on the other machines too. A service that systemd gives its own `/tmp` needs it.
+
+It works for programs with general actors. A host of contained actors calls `atto_deploy_control_open_service_v1`.
+
 ## Other machines
 
 ```sh
@@ -106,7 +128,7 @@ atto-deploy stage --cohort pricing --image pricing.so --sha256 "$HEX" \
 - **`rollback`** does not wait for a machine that is gone before it changes the others.
 
 
-Limits: you list the processes yourself, native programs of the LLVM and Cranelift compilers only, and Unix only. A promoted version survives a restart only if the process has a store; `inspect` shows `after_restart`, and `promote` prints a warning on stderr (exit status still 0) when a restart would run something else. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
+Limits: you list the machines yourself, native programs of the LLVM and Cranelift compilers only, and Unix only. A promoted version survives a restart only if the process has a store; `inspect` shows `after_restart`, and `promote` prints a warning on stderr (exit status still 0) when a restart would run something else. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
 
 Current [launcher](https://github.com/atto-lang/atto-cli) route: `atto deploy plan INPUT.json` or `atto deploy plan --live INPUT.json`. The former delegates advisory planning to the topology extension; the latter reads an exact target/candidate descriptor and requests current inventory via the read-only planning API. ATTO_TOPOLOGY_CLI selects the extension; live mode uses ATTO_CONTROL_URL and ATTO_CONTROL_TOKEN. Neither is an apply operation. See [topology planner #38](https://github.com/atto-lang/atto-deploy-stack.rs/pull/38).
 

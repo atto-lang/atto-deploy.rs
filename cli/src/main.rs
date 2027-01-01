@@ -39,6 +39,11 @@ Options:
   --socket HOST:/PATH   the same on another machine, through ssh (or the program
                    in $ATTO_DEPLOY_SSH). Log in as the user that runs the process,
                    with a key: ssh is not allowed to ask for a password
+  --service NAME   instead of --socket: all processes that were started with
+                   `--actor-control-service NAME` by this user, on this machine
+  --host HOST      with --service: those on HOST instead, through ssh. Repeat it
+                   for several machines
+  --expect N       with --service: refuse unless exactly N processes are found
   --source FILE    build this .atto file. Needs the LLVM compiler ($ATTOLANG_LLVMC,
                    default: oreslang-llvmc) and a clang that reads its output
                    ($CLANG, default: clang)
@@ -92,6 +97,14 @@ Several processes:
   runs out of time. Exit status 4 means that one failed while the last step was
   being promoted, so they run different versions.
 
+Services:
+  Every machine must answer and have at least one process of the service, and the
+  processes found are then changed as above. If another one has started by the time
+  the change is done, exit status 4 says so; run the command again. `rollback`
+  does not wait for a machine that cannot be asked, and then ends with status 4.
+  `inspect` shows the others and ends with status 2.
+  Processes are found in $ATTO_DEPLOY_DIR, or /tmp/atto-deploy-UID without it.
+
 Planning is separate: see `atto deploy plan` in the atto launcher.";
 
 #[cfg(unix)]
@@ -111,6 +124,7 @@ mod unix {
     use atto_deploy_core::build::{build, Built, Kind, Toolchain};
     use atto_deploy_core::control::{Change, Client, Error, OperationId, Reply};
     use atto_deploy_core::fleet::{is_rollback, next, plan, Next, Progress, Step, View};
+    use atto_deploy_core::service;
     use std::collections::BTreeMap;
     use std::os::unix::fs::DirBuilderExt;
     use std::path::{Path, PathBuf};
@@ -217,7 +231,8 @@ mod unix {
         (bps <= 10_000).then_some(bps)
     }
 
-    struct Options(BTreeMap<String, String>, Vec<String>);
+    /// The options that are given once, the sockets and the hosts.
+    struct Options(BTreeMap<String, String>, Vec<String>, Vec<String>);
 
     impl Options {
         fn parse(verb: &str, args: &[String]) -> Result<Self, String> {
@@ -232,24 +247,35 @@ mod unix {
                 _ => return Err(format!("unknown command '{verb}'")),
             };
             let mut found = BTreeMap::new();
-            let mut sockets = Vec::new();
+            let (mut sockets, mut hosts) = (Vec::new(), Vec::new());
             let mut args = args.iter();
             while let Some(name) = args.next() {
-                let general = verb != "build" && ["--socket", "--timeout"].contains(&name.as_str());
+                let general = verb != "build" && ["--socket", "--service", "--host", "--expect", "--timeout"].contains(&name.as_str());
                 if !general && !extra.contains(&name.as_str()) {
                     return Err(format!("'{verb}' does not take '{name}'"));
                 }
                 let value = args.next().ok_or_else(|| format!("{name} needs a value"))?;
-                if name == "--socket" {
-                    if sockets.contains(value) {
+                let list = match name.as_str() {
+                    "--socket" => Some(&mut sockets),
+                    "--host" => Some(&mut hosts),
+                    _ => None,
+                };
+                if let Some(list) = list {
+                    if list.contains(value) {
                         return Err(format!("{value} is given twice"));
                     }
-                    sockets.push(value.clone());
+                    list.push(value.clone());
                 } else if found.insert(name.clone(), value.clone()).is_some() {
                     return Err(format!("{name} is given twice"));
                 }
             }
-            Ok(Self(found, sockets))
+            if found.contains_key("--service") && !sockets.is_empty() {
+                return Err("give --service or --socket, not both".into());
+            }
+            if !found.contains_key("--service") && (!hosts.is_empty() || found.contains_key("--expect")) {
+                return Err("--host and --expect need --service".into());
+            }
+            Ok(Self(found, sockets, hosts))
         }
 
         fn need(&self, name: &str) -> Result<&str, Failure> {
@@ -260,6 +286,49 @@ mod unix {
             let parse = |v: &String| v.parse().map_err(|_| Failure::NoAction(format!("{name} needs a whole number")));
             self.0.get(name).map(parse).transpose()
         }
+    }
+
+    fn count(processes: usize) -> String {
+        format!("{processes} process{}", if processes == 1 { "" } else { "es" })
+    }
+
+    /// The processes of a service, and what kept others from being found.
+    fn find_service(options: &Options, name: &str, timeout: Duration) -> Result<(Vec<String>, Vec<String>), Failure> {
+        let directory = std::env::var("ATTO_DEPLOY_DIR").unwrap_or_default();
+        let places: Vec<_> = if options.2.is_empty() { vec![None] } else { options.2.iter().map(|h| Some(h.as_str())).collect() };
+        let answers: Vec<_> = std::thread::scope(|scope| {
+            let directory = &directory;
+            let asked: Vec<_> = places.iter().map(|host| scope.spawn(move || service::find(*host, name, directory, timeout))).collect();
+            asked.into_iter().map(|a| a.join().expect("a request thread panicked")).collect()
+        });
+        let (mut sockets, mut missed) = (Vec::new(), Vec::new());
+        for (host, answer) in places.iter().zip(answers) {
+            let place = host.unwrap_or("this machine");
+            match answer {
+                Ok(found) if found.is_empty() => missed.push(format!("no process of service '{name}' on {place}")),
+                Ok(found) => sockets.extend(found),
+                Err(m) => missed.push(format!("{place}: {m}")),
+            }
+        }
+        if let Some(n) = options.number("--expect")?.filter(|n| *n != sockets.len() as u64) {
+            missed.push(format!("{} of service '{name}' found, not {n}", count(sockets.len())));
+        }
+        Ok((sockets, missed))
+    }
+
+    /// Look again after a change: a process that started in the meantime is not
+    /// among those that have it.
+    fn started_since(options: &Options, name: &str, timeout: Duration, known: &[String]) -> Result<bool, Failure> {
+        let (now, missed) = find_service(options, name, timeout)?;
+        for m in &missed {
+            eprintln!("could not look for processes that started meanwhile: {m}");
+        }
+        let new: Vec<_> = now.iter().filter(|socket| !known.contains(socket)).collect();
+        for socket in &new {
+            println!("process\t{socket}\noutcome\tnot tried");
+            eprintln!("{socket} started while the others were changed; run the command again");
+        }
+        Ok(!new.is_empty())
     }
 
     /// A private directory for a build that nobody asked to keep.
@@ -358,7 +427,7 @@ mod unix {
                     samples: positive("--samples")?,
                     step_ms: positive("--step-timeout")? * 1000,
                     failures: options.number("--failures")?.unwrap_or(0).min(u64::from(u32::MAX)),
-                    held: options.1.len() > 1,
+                    held: false, // set below, when the processes are known
                 })
             }
             "rollback" => Some(Change::Traffic { bps: 0 }),
@@ -370,7 +439,44 @@ mod unix {
         if !(1..=3600).contains(&timeout) {
             return Err(Failure::NoAction("--timeout needs 1 to 3600 seconds".into()));
         }
-        let mut sockets = options.1.clone();
+        let timeout = Duration::from_secs(timeout);
+        let Some(name) = options.0.get("--service") else {
+            return act(verb, &options, change, key_argument, out, options.1.clone(), timeout);
+        };
+        let (found, missed) = find_service(&options, name, timeout)?;
+        if found.is_empty() || (!["rollback", "inspect"].contains(&verb.as_str()) && !missed.is_empty()) {
+            return Err(Failure::NoAction(missed.join("; ")));
+        }
+        eprintln!("found {} of service '{name}'", count(found.len()));
+        let result = act(verb, &options, change, key_argument, out, found.clone(), timeout);
+        for m in &missed {
+            eprintln!("{}: {m}", if verb == "inspect" { "incomplete" } else { "not rolled back" });
+        }
+        if verb == "inspect" {
+            return if missed.is_empty() { result } else { Err(Failure::Several(2)) };
+        }
+        let moves = ["stage", "traffic", "canary", "promote"].contains(&verb.as_str());
+        let done = matches!(result, Ok(_) | Err(Failure::Several(0)));
+        let incomplete = !missed.is_empty() || (moves && done && started_since(&options, name, timeout, &found)?);
+        if !(done && incomplete) {
+            return result;
+        }
+        if let Ok(reply) = result {
+            print(&reply);
+        }
+        Err(Failure::Several(4))
+    }
+
+    fn act(
+        verb: &str,
+        options: &Options,
+        change: Option<Change>,
+        key_argument: u64,
+        out: Option<PathBuf>,
+        mut sockets: Vec<String>,
+        timeout: Duration,
+    ) -> Result<Reply, Failure> {
+        let from_source = options.0.contains_key("--source");
         if sockets.is_empty() {
             sockets.push(std::env::var("ATTO_DEPLOY_SOCKET").map_err(|_| Failure::NoAction("--socket is required".into()))?);
         }
@@ -378,10 +484,13 @@ mod unix {
         if fleet && options.0.contains_key("--wait") {
             return Err(Failure::NoAction("--wait takes one --socket: a canary in several processes needs this command".into()));
         }
-        let clients: Vec<_> = sockets.iter().map(|s| (s.as_str(), Client::to(s, Duration::from_secs(timeout)))).collect();
+        let clients: Vec<_> = sockets.iter().map(|s| (s.as_str(), Client::to(s, timeout))).collect();
         // Kept until the process has loaded its own copy.
         let mut scratch = None;
         let mut change = change;
+        if let Some(Change::Canary { held, .. }) = &mut change {
+            *held = fleet;
+        }
         if from_source {
             options.need("--cohort")?;
             same_platform(&clients)?;
@@ -389,7 +498,7 @@ mod unix {
                 Some(out) => out,
                 None => scratch.insert(Scratch::new()?).0.clone(),
             };
-            let built = build_source(&options, &out)?;
+            let built = build_source(options, &out)?;
             eprintln!("built {}", built.sha256);
             let stage = Change::Stage { sha256: built.sha256, image: built.image, key_argument };
             if verb == "canary" {
@@ -399,15 +508,22 @@ mod unix {
                         other => return other,
                     }
                 } else {
-                    one(&clients[0].1, "stage", &options, Some(&stage))?;
+                    one(&clients[0].1, "stage", options, Some(&stage))?;
                 }
                 eprintln!("staged; if the canary does not start, `abort` drops the new version");
             } else {
                 change = Some(stage);
             }
         }
-        if let [(_, client)] = &clients[..] {
-            return one(client, verb, &options, change.as_ref());
+        let by_name = options.0.contains_key("--service");
+        if by_name && verb == "inspect" {
+            return inspect_all(&clients);
+        }
+        if let [(socket, client)] = &clients[..] {
+            if by_name {
+                println!("process\t{socket}");
+            }
+            return one(client, verb, options, change.as_ref());
         }
         let Some(change) = change else {
             if verb == "inspect" {
