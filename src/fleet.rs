@@ -28,6 +28,8 @@ pub struct View {
     pub trusted_keys: u64,
     /// The process can run a staged version on copies of its messages.
     pub compares: bool,
+    /// The process can go back to the state that it kept from before an upgrade.
+    pub restores: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +61,7 @@ impl View {
             knows_drain: inventory.get("drain_policy") == Some("1"),
             trusted_keys: get("trusted_keys").map_or(Ok(0), str::parse).map_err(|_| "the process did not say how many keys it trusts")?,
             compares: inventory.get("compare") == Some("1"),
+            restores: inventory.get("restore") == Some("1"),
         })
     }
 
@@ -76,6 +79,12 @@ impl View {
     pub fn refuses(&self, change: &Change) -> Option<String> {
         if matches!(change, Change::Compare { .. }) {
             return self.cannot_compare().map(str::to_string);
+        }
+        if matches!(change, Change::Restore { .. }) && self.canary {
+            return Some("a canary is running; end it with rollback first, and then repeat this with --lose-changes".into());
+        }
+        if matches!(change, Change::Restore { .. }) && !self.restores {
+            return Some("this process cannot go back to the state from before an upgrade by request; build it with a newer runtime, or use rollback without --lose-changes".into());
         }
         let Change::Stage { key_argument, drain, signature, .. } = change else { return None };
         if self.trusted_keys > 0 && signature.is_none() {
@@ -187,7 +196,8 @@ pub fn plan(change: &Change, views: &[View]) -> Result<Vec<Step>, String> {
     }
     let step = |already: bool| if already { Step::Already } else { Step::Run };
     match change {
-        Change::Compare { .. } => Ok(vec![Step::Run; views.len()]),
+        // Also after the version was dropped: an actor keeps its earlier state for a while.
+        Change::Compare { .. } | Change::Restore { .. } => Ok(vec![Step::Run; views.len()]),
         Change::Stage { sha256, .. } => {
             if candidate.is_some_and(|c| c != sha256) {
                 return Err("another new version is already staged".into());
@@ -300,12 +310,12 @@ mod tests {
 
     fn view(stable: &str, candidate: &str, bps: u32) -> View {
         let candidate = (!candidate.is_empty()).then(|| candidate.to_string());
-        View { epoch: 1, bps: Some(bps), stable: Some(stable.into()), candidate: Some(candidate), canary: false, key_argument: 0, knows_keys: true, drain: DrainPolicy::Process, knows_drain: true, trusted_keys: 0, compares: true }
+        View { epoch: 1, bps: Some(bps), stable: Some(stable.into()), candidate: Some(candidate), canary: false, key_argument: 0, knows_keys: true, drain: DrainPolicy::Process, knows_drain: true, trusted_keys: 0, compares: true, restores: true }
     }
     fn stage(sha: &str) -> Change {
         Change::Stage { sha256: sha.into(), image: "/i".into(), key_argument: 0, drain: DrainPolicy::Process, signature: None }
     }
-    const LOST: View = View { epoch: 1, bps: None, stable: None, candidate: None, canary: false, key_argument: 0, knows_keys: true, drain: DrainPolicy::Process, knows_drain: true, trusted_keys: 0, compares: true };
+    const LOST: View = View { epoch: 1, bps: None, stable: None, candidate: None, canary: false, key_argument: 0, knows_keys: true, drain: DrainPolicy::Process, knows_drain: true, trusted_keys: 0, compares: true, restores: true };
 
     #[test]
     fn all_processes_choose_by_the_same_key() {
@@ -410,11 +420,14 @@ mod tests {
         let views = [View { canary: true, ..view("a", "b", 0) }, view("a", "b", 0)];
         assert!(plan(&Change::Abort, &views).is_err());
         assert_eq!(plan(&Change::Traffic { bps: 0 }, &views).unwrap(), [Run, Already]);
+        assert!(plan(&Change::Restore { lose: 9 }, &views).is_err());
+        // One that has the version no more may still have the state from before it.
+        assert_eq!(plan(&Change::Restore { lose: 9 }, &[view("a", "b", 1000), view("a", "", 0)]).unwrap(), [Run, Run]);
     }
 
     #[test]
     fn reads_an_inventory() {
-        let text = |body: &str| Reply::parse(&format!("atto-deploy-control/1\t0\tOK\nrollout_key\t1\ndrain_policy\t1\ncompare\t1\ncohort\tc\nepoch\t4\n{body}end\n")).unwrap();
+        let text = |body: &str| Reply::parse(&format!("atto-deploy-control/1\t0\tOK\nrollout_key\t1\ndrain_policy\t1\ncompare\t1\nrestore\t1\ncohort\tc\nepoch\t4\n{body}end\n")).unwrap();
         let got = View::read(&text("candidate_bps\t0\nstable\thost\ncandidate\tnone\n"), "c").unwrap();
         assert_eq!(got, View { epoch: 4, ..view("host", "", 0) });
         let got = View::read(&text("candidate_bps\tunknown\nstable\tunknown\ncandidate\tunknown\n"), "c").unwrap();
@@ -429,6 +442,7 @@ mod tests {
         let older = Reply::parse("atto-deploy-control/1\t0\tOK\ncohort\tc\nepoch\t4\nend\n").unwrap();
         let older = View::read(&older, "c").unwrap();
         assert!(!older.knows_keys && !older.knows_drain);
+        assert!(older.refuses(&Change::Restore { lose: 1 }).is_some() && older.refuses(&Change::Traffic { bps: 0 }).is_none());
     }
 
     fn held() -> Change {

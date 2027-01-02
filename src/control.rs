@@ -144,6 +144,10 @@ pub enum Change {
     /// Run the staged version on copies of `receives` messages, one in `every`, and
     /// count how often it behaves differently. No actor changes.
     Compare { receives: u64, every: u64 },
+    /// Every actor goes back to the current version, and to exactly the state that it
+    /// had before the upgrade. If one of them would lose more than `lose` changes that
+    /// it has made since, none goes back.
+    Restore { lose: u64 },
 }
 
 impl Change {
@@ -175,6 +179,7 @@ impl Change {
             }
             Self::ContinueCanary => ("canary-continue", String::new()),
             Self::Compare { receives, every } => ("compare", format!("\t{receives}\t{every}")),
+            Self::Restore { lose } => ("restore", format!("\t{lose}")),
             // It always applies, so it carries no epoch.
             Self::CancelCanary => return Ok(format!("canary-cancel\t{cohort}\t{}\t{}", id.namespace, id.sequence)),
         };
