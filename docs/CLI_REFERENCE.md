@@ -1,6 +1,6 @@
 # Deploy CLI reference
 
-`atto-deploy` changes the code of live actors and tenants in running Atto processes, through each process's control socket. Run `atto-deploy --help` for the full text.
+`atto-deploy` changes the code of live actors and tenants in running Atto processes, through each process's control socket. The [tutorial](TUTORIAL.md) shows it with a small program. Run `atto-deploy --help` for the full text.
 
 | Command | Effect |
 |---|---|
@@ -127,6 +127,7 @@ For each type it stages the version, gives it all actors, waits until none of th
 
 - **It checks first.** Every process must run the code of `--from`, outside the actors too. Use the compiler that built the processes, in the same version. If anything does not fit, nothing changes (exit status 2).
 - **A step that does not end is taken back.** After `--step-timeout` seconds (120 if you do not say), the actors of that type return to the old version. Earlier steps stay. All messages can be read in that state.
+- **It prints little.** Each step has its name and the numbers of its operations, for `receipt`. Only a process where a step failed is described in full; `inspect` describes the others.
 - **To go on, run the same command again.** It looks at what each process runs and continues there, also after the command was killed.
 - **To go back, swap `--from` and `--source`.**
 - **Without `--steps`, all actors of a type get the version at once.** With it, each type starts with a canary, see below.
