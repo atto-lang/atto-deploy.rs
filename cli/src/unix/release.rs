@@ -19,7 +19,7 @@ fn refuse<T>(why: String) -> Result<T, Failure> {
     Err(Failure::NoAction(why))
 }
 
-/// The result of `several`, where 0 means that all processes have the change.
+/// The result of `change_all`, where 0 means that all processes have the change.
 fn all(result: Result<Reply, Failure>) -> Result<(), Failure> {
     match result {
         Ok(_) | Err(Failure::Several(0)) => Ok(()),
@@ -68,7 +68,7 @@ pub(super) fn release(options: &Options, clients: &Clients, timeout: Duration) -
             if view.canary {
                 return Err(named(format!("an automatic canary of {actor} is running; wait for it, or stop it with rollback")));
             }
-            // An interrupted release leaves one behind in the step where it stopped. `several` compares it.
+            // An interrupted release leaves one behind in the step where it stopped. `change_all` compares it.
             if at != done && view.candidate != Some(None) {
                 return Err(named(format!("a version of {actor} is staged already; promote it, or `rollback` and `abort` it first")));
             }
@@ -108,7 +108,7 @@ pub(super) fn release(options: &Options, clients: &Clients, timeout: Duration) -
             Failure::NoAction(m) => m,
             _ => "not every process took the new version".into(),
         };
-        let staged = all(several(&waiting, actor, &stage)).map_err(refused);
+        let staged = all(change_all(&waiting, actor, &stage, true)).map_err(refused);
         if let Some(canary) = canary.as_ref().filter(|_| step.no_canary.is_none()) {
             let ended = staged.and_then(|()| match canary_together(&waiting, actor, canary, true) {
                 Ok(_) | Err(Failure::Several(0)) => Ok(None),
@@ -130,13 +130,13 @@ pub(super) fn release(options: &Options, clients: &Clients, timeout: Duration) -
                 }
             }
         }
-        let moved = staged.and_then(|()| all(several(&waiting, actor, &ALL)).map_err(refused));
+        let moved = staged.and_then(|()| all(change_all(&waiting, actor, &ALL, true)).map_err(refused));
         if let Err(why) = moved.and_then(|()| settle(&waiting, actor, limit)) {
             eprintln!("{why}; taking the new {actor} back");
             let clean = take_back(&waiting, actor);
             return Err(stopped(at, &actors, clean));
         }
-        if let Err(e) = all(several(&waiting, actor, &Change::Promote)) {
+        if let Err(e) = all(change_all(&waiting, actor, &Change::Promote, true)) {
             if let Failure::NoAction(m) | Failure::Unknown(m) = &e {
                 eprintln!("{m}");
             }
