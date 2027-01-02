@@ -526,6 +526,11 @@ mod unix {
         };
         let mut fields: Vec<_> = found.actors.iter().map(|(name, state)| (word(*state).to_string(), name.clone())).collect();
         fields.push(("main".into(), word(found.main).into()));
+        let known = old.iter().all(|o| o.main.is_some() && o.unknown().is_empty());
+        // One compiler read both sources, if there are two.
+        if clients.is_some() && known && found.everything() {
+            eprintln!("warning: all code differs. If you did not change that much, another version of the compiler built the running one; compare two sources with --from then");
+        }
         if found.main == State::Changed && old.iter().all(|o| o.main.is_some()) {
             eprintln!("warning: code outside the actors differs too; running processes keep the old one until an ordinary release");
         }
