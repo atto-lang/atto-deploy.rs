@@ -76,7 +76,7 @@ Each `changed` type is a cohort to `stage`.
 - The compiler gives the code of each type a SHA-256 and writes it into programs and images. It covers everything that the code can reach: its own functions, shared ones, constants, state and messages. So a change in a shared function names every type that uses it. Comments, unused functions and names of functions do not count.
 - `main` is the code outside the actors. A running process keeps the old one, so if it changed you also need an ordinary release. `added` types need one too, if `main` is to start them.
 - **When in doubt it says `changed`.** If the types stand in another order, those that start actors count as changed. More code in `main` changes only `main`.
-- Use the compiler that compiled the processes, in the same version. Another one may generate other code, and then types count as changed. The reverse also exists: a change that is only in the optimizer, the runtime or the linker is not seen.
+- Use the compiler that compiled the processes, in the same version. Another one may generate other code, and then types count as changed. If all code differs, a warning says that this may be why. The reverse also exists: a change that is only in the optimizer, the runtime or the linker is not seen.
 - With several processes, what differs in one of them is `changed`. Only the version in use counts, not a candidate.
 - A process that was built by an older compiler does not tell what code it runs. Its types all count as `changed`, and a warning says so. Compare two sources then: `--from` takes the one that was released.
 
@@ -129,16 +129,32 @@ For each type it stages the version, gives it all actors, waits until none of th
 - **A step that does not end is taken back.** After `--step-timeout` seconds (120 if you do not say), the actors of that type return to the old version. Earlier steps stay. All messages can be read in that state.
 - **To go on, run the same command again.** It looks at what each process runs and continues there, also after the command was killed.
 - **To go back, swap `--from` and `--source`.**
-- **It has no canary.** All actors of a type get the version at once. For a careful start, deploy the first steps yourself with `canary`, and then use `release` for the rest.
+- **Without `--steps`, all actors of a type get the version at once.** With it, each type starts with a canary, see below.
 - `--drain-policy` and `--sign-with` mean the same as for `stage`. With `cancel`, `inspect` shows `messages_lost`.
 - It refuses types that can only switch together, and processes that do not tell what code they run.
 - A promoted version survives a restart only if the process has a store. Otherwise a warning says so.
+
+With a canary for each type:
+
+```sh
+atto-deploy release --service shop --from ../running/shop.atto --source shop.atto --compiler atto-cranelift \
+  --steps 1,10,50,100 --samples 500 --step-timeout 120
+```
+
+- `--steps` and `--samples` mean the same as for [`canary`](#automatic-canary), for one process too. `--step-timeout` is then the time for each percentage.
+- **One failure ends the release.** The type gets its old version back in all processes. There is no `--failures`: an actor that could not change counts as a failure too, and the next type may send it messages that it cannot read.
+- **The last percentage also waits for old work.** The version is promoted only when every actor has changed, in all processes.
+- **A type that gets too few messages does not pass.** Its step runs out of time. Choose `--samples` for the quietest type that changes, or release without `--steps`. If no actor of the type is chosen in a step, that step passes at once.
+- **Some types cannot have a canary.** `plan` marks them with `no_canary`: old and new actors of the type must not run side by side for long. They change at once, with a warning.
+- **The state must be able to go back.** If the new version of a type cannot hand its state to the old one, the process refuses the canary and the release stops there. Go on without `--steps`.
+- If the command is killed, every process takes back the version that its canary was trying, when the step runs out of time. Then run the command again.
 
 | Exit status | Meaning |
 |---|---|
 | 0 | Every process has the new version |
 | 1 | No safe order, or the first step was taken back: the old version runs everywhere |
 | 2 | Nothing was changed |
+| 3 | A process does not say how its canary ended. Look with `inspect`, then run the command again |
 | 4 | Stopped after some steps. The output says which |
 
 ### Tenants

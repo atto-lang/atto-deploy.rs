@@ -10,7 +10,7 @@ Usage:
   atto-deploy changed  --socket PATH --source FILE
   atto-deploy changed  --from FILE --source FILE
   atto-deploy plan     --from FILE --source FILE
-  atto-deploy release  --socket PATH --from FILE --source FILE
+  atto-deploy release  --socket PATH --from FILE --source FILE [--steps LIST --samples N]
   atto-deploy inspect  --socket PATH
   atto-deploy stage    --socket PATH --cohort NAME --source FILE
   atto-deploy stage    --socket PATH --cohort NAME --image FILE --sha256 HEX
@@ -38,7 +38,8 @@ Usage:
             finishes old work. Checks first that they run --from. If a step does
             not end within --step-timeout (default: 120), its type gets the old
             version back. Run it again to go on, or swap --from and --source to
-            go back
+            go back. With --steps and --samples each type starts with a canary,
+            where one failure takes its new version back and ends the release
   stage     load a new version next to the current one; it gets no traffic yet
   traffic   run the new version for N percent of the cohort's actors (0-100, up
             to two decimals)
@@ -292,7 +293,7 @@ mod unix {
                 "sign" => &["--key", "--cohort", "--sha256"],
                 "build" => &["--source", "--compiler", "--cohort", "--out", "--upgrade-from"],
                 "changed" | "plan" => &["--from", "--source", "--compiler"],
-                "release" => &["--from", "--source", "--compiler", "--drain-policy", "--sign-with", "--step-timeout"],
+                "release" => &["--from", "--source", "--compiler", "--drain-policy", "--sign-with", "--steps", "--samples", "--step-timeout"],
                 "inspect" => &[],
                 "stage" => &["--cohort", "--epoch", "--key-argument", "--drain-policy", "--sign-with", "--signature", "--image", "--sha256", "--source", "--compiler", "--out", "--upgrade-from"],
                 "traffic" => &["--cohort", "--epoch", "--percent"],
@@ -529,6 +530,11 @@ mod unix {
         };
         let mut fields: Vec<_> = found.actors.iter().map(|(name, state)| (word(*state).to_string(), name.clone())).collect();
         fields.push(("main".into(), word(found.main).into()));
+        let known = old.iter().all(|o| o.main.is_some() && o.unknown().is_empty());
+        // One compiler read both sources, if there are two.
+        if clients.is_some() && known && found.everything() {
+            eprintln!("warning: all code differs. If you did not change that much, another version of the compiler built the running one; compare two sources with --from then");
+        }
         if found.main == State::Changed && old.iter().all(|o| o.main.is_some()) {
             eprintln!("warning: code outside the actors differs too; running processes keep the old one until an ordinary release");
         }
@@ -621,6 +627,23 @@ mod unix {
         Reply { code: 0, status: "OK".into(), fields }
     }
 
+    /// The shares of a canary, in basis points.
+    fn canary_steps(options: &Options) -> Result<Vec<u32>, Failure> {
+        let steps: Option<Vec<u32>> = options.need("--steps")?.split(',').map(basis_points).collect();
+        let rising = |s: &Vec<u32>| s[0] > 0 && s.windows(2).all(|w| w[0] < w[1]) && s.last() == Some(&10_000);
+        steps
+            .filter(|s| s.len() <= 16 && rising(s))
+            .ok_or_else(|| Failure::NoAction("--steps needs up to 16 rising percentages that end in 100, such as 1,10,50,100".into()))
+    }
+
+    fn positive(options: &Options, name: &str) -> Result<u64, Failure> {
+        match options.number(name)? {
+            Some(n) if n > 0 && n <= u64::from(u32::MAX) => Ok(n),
+            Some(_) => Err(Failure::NoAction(format!("{name} is out of range"))),
+            None => Err(Failure::NoAction(format!("{name} is required"))),
+        }
+    }
+
     fn run(args: &[String]) -> Result<Reply, Failure> {
         let (verb, rest) = args.split_first().ok_or_else(|| Failure::NoAction("no command".into()))?;
         let options = Options::parse(verb, rest).map_err(Failure::NoAction)?;
@@ -684,20 +707,10 @@ mod unix {
                 Some(Change::Traffic { bps })
             }
             "canary" => {
-                let steps: Option<Vec<u32>> = options.need("--steps")?.split(',').map(basis_points).collect();
-                let rising = |s: &Vec<u32>| s[0] > 0 && s.windows(2).all(|w| w[0] < w[1]) && s.last() == Some(&10_000);
-                let steps_bps = steps.filter(|s| s.len() <= 16 && rising(s)).ok_or_else(|| {
-                    Failure::NoAction("--steps needs up to 16 rising percentages that end in 100, such as 1,10,50,100".into())
-                })?;
-                let positive = |name: &str| match options.number(name)? {
-                    Some(n) if n > 0 && n <= u64::from(u32::MAX) => Ok(n),
-                    Some(_) => Err(Failure::NoAction(format!("{name} is out of range"))),
-                    None => Err(Failure::NoAction(format!("{name} is required"))),
-                };
                 Some(Change::Canary {
-                    steps_bps,
-                    samples: positive("--samples")?,
-                    step_ms: positive("--step-timeout")? * 1000,
+                    steps_bps: canary_steps(&options)?,
+                    samples: positive(&options, "--samples")?,
+                    step_ms: positive(&options, "--step-timeout")? * 1000,
                     failures: options.number("--failures")?.unwrap_or(0).min(u64::from(u32::MAX)),
                     held: false, // set below, when the processes are known
                 })
@@ -825,7 +838,7 @@ mod unix {
             return Err(Failure::NoAction("--epoch belongs to one process, so it takes one --socket".into()));
         }
         if matches!(change, Change::Canary { .. }) {
-            return canary_together(&clients, options.need("--cohort")?, &change);
+            return canary_together(&clients, options.need("--cohort")?, &change, false);
         }
         several(&clients, options.need("--cohort")?, &change)
     }
@@ -833,8 +846,12 @@ mod unix {
     /// One canary in several processes. Each of them counts its own evidence and
     /// waits after a step; this command releases the step when all have passed
     /// it. Without this command every process rolls back by itself.
-    fn canary_together(clients: &Clients, cohort: &str, change: &Change) -> Result<Reply, Failure> {
-        let Change::Canary { step_ms, failures, .. } = change else { unreachable!("the caller checked") };
+    ///
+    /// With `settled`, the last step also needs every actor to have changed, in all
+    /// processes. An actor that is still busy with old work does not fail a canary, but
+    /// after the promotion it could no longer be taken back.
+    fn canary_together(clients: &Clients, cohort: &str, change: &Change, settled: bool) -> Result<Reply, Failure> {
+        let Change::Canary { steps_bps, step_ms, failures, .. } = change else { unreachable!("the caller checked") };
         let named = |socket: &str, e: Failure| match e {
             Failure::NoAction(m) => Failure::NoAction(format!("{socket}: {m}")),
             other => other,
@@ -861,10 +878,16 @@ mod unix {
         let mut silent = 0;
         while why.is_none() {
             let (mut seen, mut lost) = (Vec::new(), None);
+            let mut busy = Vec::new();
             for ((socket, _), answer) in clients.iter().zip(at_once(clients, Client::inspect)) {
                 match answer {
                     Ok(reply) => match Progress::read(&reply, cohort) {
-                        Some(progress) => seen.push(progress),
+                        Some(progress) => {
+                            if settled && progress.step as usize == steps_bps.len() {
+                                busy.extend(release::unfinished(&reply, cohort).map(|m| format!("{socket}: {m}")));
+                            }
+                            seen.push(progress);
+                        }
                         None => why = Some(format!("{socket} has no canary any more")),
                     },
                     Err(e) => lost = Some(format!("{socket} does not answer: {e}")),
@@ -883,7 +906,10 @@ mod unix {
             }
             silent = 0;
             let passed = seen.iter().filter(|p| p.waiting || p.promoted()).count();
-            let now = format!("step {}, passed in {passed} of {} processes", seen.iter().map(|p| p.step).min().unwrap_or(0), seen.len());
+            let mut now = format!("step {}, passed in {passed} of {} processes", seen.iter().map(|p| p.step).min().unwrap_or(0), seen.len());
+            if passed == seen.len() && !busy.is_empty() {
+                now += &format!("; waiting: {}", busy.join("; "));
+            }
             if now != shown {
                 eprintln!("{now}");
                 shown = now;
@@ -891,6 +917,8 @@ mod unix {
             match next(&seen, *failures) {
                 Next::Promoted => break,
                 Next::Stop(m) => why = Some(m),
+                // A process that waits too long rolls back by itself.
+                Next::Release(_) if !busy.is_empty() => std::thread::sleep(Duration::from_millis(200)),
                 Next::Release(which) => {
                     let wanted: BTreeMap<_, _> = clients.iter().zip(&seen).zip(which).filter(|(_, go)| *go).map(|((c, p), _)| (c.0, p.epoch)).collect();
                     // Whatever goes wrong here shows in the next round.

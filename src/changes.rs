@@ -34,6 +34,15 @@ pub struct Code {
     pub actors: Vec<(String, Option<String>)>,
 }
 
+impl Changes {
+    /// Nothing that both versions have is the same. A person rarely changes all
+    /// of a program, but another version of the compiler can.
+    pub fn everything(&self) -> bool {
+        let both: Vec<_> = self.actors.iter().filter(|a| matches!(a.1, State::Changed | State::Unchanged)).collect();
+        self.main == State::Changed && both.len() > 1 && both.iter().all(|a| a.1 == State::Changed)
+    }
+}
+
 fn digest(text: &str) -> Option<String> {
     (text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then(|| text.to_string())
 }
@@ -125,6 +134,18 @@ mod tests {
         let mut text: Vec<_> = found.actors.iter().map(|(name, state)| format!("{name} {state:?}")).collect();
         text.push(format!("main {:?}", found.main));
         text.join(", ")
+    }
+
+    #[test]
+    fn a_change_of_everything_is_noticed() {
+        let old = [source(&[("Cart", 'a'), ("Log", 'b')], '0')];
+        let everything = |new: &[(&str, char)], main| compare(&old, &source(new, main)).everything();
+        assert!(everything(&[("Cart", 'c'), ("Log", 'd')], '1'));
+        assert!(everything(&[("Cart", 'c'), ("Log", 'd'), ("More", 'e')], '1'));
+        assert!(!everything(&[("Cart", 'c'), ("Log", 'd')], '0'));
+        assert!(!everything(&[("Cart", 'c'), ("Log", 'b')], '1'));
+        // One type and `main` is an ordinary change.
+        assert!(!everything(&[("Cart", 'c')], '1'));
     }
 
     #[test]
