@@ -37,6 +37,9 @@ fn bad_requests_fail_closed() {
         &["canary", "--cohort", "c", "--steps", "10,100", "--samples", "5", "--step-timeout", "9", "--socket", "/a", "--socket", "/b"],
         &["stage", "--socket", "/nonexistent/s", "--cohort", "c", "--image", "/bin/sh", "--sha256", "12"],
         &["changed", "--source", "/nonexistent.atto"],
+        &["release", "--socket", "/nonexistent/s", "--source", "/nonexistent.atto"],
+        &["release", "--socket", "/nonexistent/s", "--from", "/nonexistent.atto", "--source", "/nonexistent.atto"],
+        &["release", "--from", "/x.atto", "--source", "/x.atto"],
         &["changed", "--from", "/nonexistent.atto", "--source", "/nonexistent.atto", "--socket", "/s"],
         &["keygen", "--out", "/nonexistent/k", "--name", "ann"],
         &["keygen", "--out", "/nonexistent/k", "--name", "two words"],
@@ -66,7 +69,7 @@ fn help_and_version_are_explicit() {
     let help = run(&["--help"]);
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("Exit status"));
-    for verb in ["build", "changed", "plan", "inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt", "keygen", "sign"] {
+    for verb in ["build", "changed", "plan", "release", "inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt", "keygen", "sign"] {
         let out = run(&[verb, "--help"]);
         assert!(out.status.success(), "{verb}");
         assert_eq!(out.stdout, help.stdout, "{verb}");

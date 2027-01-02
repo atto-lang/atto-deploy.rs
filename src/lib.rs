@@ -18,6 +18,8 @@ pub mod control;
 pub mod fleet;
 pub mod plan;
 #[cfg(unix)]
+pub mod release;
+#[cfg(unix)]
 pub mod service;
 #[cfg(unix)]
 pub mod sign;

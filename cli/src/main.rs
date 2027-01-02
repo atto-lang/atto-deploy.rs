@@ -10,6 +10,7 @@ Usage:
   atto-deploy changed  --socket PATH --source FILE
   atto-deploy changed  --from FILE --source FILE
   atto-deploy plan     --from FILE --source FILE
+  atto-deploy release  --socket PATH --from FILE --source FILE
   atto-deploy inspect  --socket PATH
   atto-deploy stage    --socket PATH --cohort NAME --source FILE
   atto-deploy stage    --socket PATH --cohort NAME --image FILE --sha256 HEX
@@ -33,6 +34,11 @@ Usage:
             in --from to the one in --source, so that no message reaches a type
             that cannot read it. Changes nothing. Exit status 1 if there is no
             such order
+  release   take these steps in the processes, each until no actor is left that
+            finishes old work. Checks first that they run --from. If a step does
+            not end within --step-timeout (default: 120), its type gets the old
+            version back. Run it again to go on, or swap --from and --source to
+            go back
   stage     load a new version next to the current one; it gets no traffic yet
   traffic   run the new version for N percent of the cohort's actors (0-100, up
             to two decimals)
@@ -159,12 +165,14 @@ fn main() -> ExitCode {
 
 #[cfg(unix)]
 mod unix {
+    mod release;
+
     use super::USAGE;
     use atto_deploy_core::build::{build, code, describe, Built, Kind, Toolchain};
-    use atto_deploy_core::changes::{compare, Code, State};
+    use atto_deploy_core::changes::{compare, Changes, Code, State};
     use atto_deploy_core::control::{Change, Client, DrainPolicy, Error, OperationId, Reply};
     use atto_deploy_core::fleet::{argument_position, fitted, is_rollback, next, plan, Next, Progress, Step, View};
-    use atto_deploy_core::plan::{self, Messages};
+    use atto_deploy_core::plan::{self, Messages, Plan};
     use atto_deploy_core::service;
     use atto_deploy_core::sign::{is_signature, Key as SigningKey};
     use std::collections::BTreeMap;
@@ -175,7 +183,7 @@ mod unix {
     use std::time::Duration;
 
     const RESENDS: u32 = 3;
-    const VERBS: [&str; 13] = ["keygen", "sign", "build", "changed", "plan", "inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt"];
+    const VERBS: [&str; 14] = ["keygen", "sign", "build", "changed", "plan", "release", "inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt"];
 
     enum Failure {
         /// Bad arguments or an unreachable process: nothing changed.
@@ -284,6 +292,7 @@ mod unix {
                 "sign" => &["--key", "--cohort", "--sha256"],
                 "build" => &["--source", "--compiler", "--out", "--upgrade-from"],
                 "changed" | "plan" => &["--from", "--source", "--compiler"],
+                "release" => &["--from", "--source", "--compiler", "--drain-policy", "--sign-with", "--step-timeout"],
                 "inspect" => &[],
                 "stage" => &["--cohort", "--epoch", "--key-argument", "--drain-policy", "--sign-with", "--signature", "--image", "--sha256", "--source", "--compiler", "--out", "--upgrade-from"],
                 "traffic" => &["--cohort", "--epoch", "--percent"],
@@ -322,6 +331,13 @@ mod unix {
                 return Err("--host and --expect need --service".into());
             }
             Ok(Self(found, sockets, hosts))
+        }
+
+        /// With the compiler of `plan`, for a build of the same program.
+        fn with_compiler(&self) -> Self {
+            let mut named = self.0.clone();
+            named.entry("--compiler".into()).or_insert_with(|| "atto-llvm".into());
+            Self(named, Vec::new(), Vec::new())
         }
 
         fn need(&self, name: &str) -> Result<&str, Failure> {
@@ -515,33 +531,58 @@ mod unix {
         Ok(Reply { code: 0, status: "OK".into(), fields })
     }
 
-    /// The steps in which the changed types can switch from one source to another.
+    /// Two versions of a program, as the compiler describes them.
+    struct Versions {
+        old: Messages,
+        new: Messages,
+        old_code: Code,
+        new_code: Code,
+        changes: Changes,
+    }
+
+    impl Versions {
+        fn read(options: &Options) -> Result<Self, Failure> {
+            let (kind, compiler) = compiler(options)?;
+            let read = |name: &str| {
+                let file = options.need(name)?;
+                let text = describe(Path::new(file), kind, &compiler).map_err(Failure::NoAction)?;
+                let both = Code::of_source(&text).and_then(|code| Ok((code, Messages::parse(&text)?)));
+                both.map_err(|e| Failure::NoAction(format!("{file}: {e}")))
+            };
+            let ((old_code, old), (new_code, new)) = (read("--from")?, read("--source")?);
+            let changes = compare(std::slice::from_ref(&old_code), &new_code);
+            Ok(Self { old, new, old_code, new_code, changes })
+        }
+
+        fn named(&self, wanted: State) -> impl Iterator<Item = String> + '_ {
+            self.changes.actors.iter().filter(move |a| a.1 == wanted).map(|a| a.0.clone())
+        }
+
+        /// The steps in which the changed types can switch.
+        fn plan(&self) -> Result<Plan, Failure> {
+            let found = plan::plan(&self.old, &self.new, &self.named(State::Changed).collect());
+            found.map_err(|why| Failure::Refused(Reply { code: 1, status: "NO_ORDER".into(), fields: vec![("reason".into(), why)] }))
+        }
+
+        fn warn(&self) {
+            if self.changes.main == State::Changed {
+                eprintln!("warning: code outside the actors differs too. The steps count on the old one, which processes keep until an ordinary release");
+            }
+        }
+    }
+
     fn order(options: &Options) -> Result<Reply, Failure> {
-        let (kind, compiler) = compiler(options)?;
-        let read = |name: &str| {
-            let file = options.need(name)?;
-            let text = describe(Path::new(file), kind, &compiler).map_err(Failure::NoAction)?;
-            let both = Code::of_source(&text).and_then(|code| Ok((code, Messages::parse(&text)?)));
-            both.map_err(|e| Failure::NoAction(format!("{file}: {e}")))
-        };
-        let ((old_code, old), (new_code, new)) = (read("--from")?, read("--source")?);
-        let found = compare(&[old_code], &new_code);
-        let named = |wanted: State| found.actors.iter().filter(move |a| a.1 == wanted).map(|a| a.0.clone());
-        let plan = match plan::plan(&old, &new, &named(State::Changed).collect()) {
-            Ok(plan) => plan,
-            Err(why) => return Err(Failure::Refused(Reply { code: 1, status: "NO_ORDER".into(), fields: vec![("reason".into(), why)] })),
-        };
+        let versions = Versions::read(options)?;
+        let plan = versions.plan()?;
         let mut fields: Vec<(String, String)> = Vec::new();
         for step in plan.steps {
             fields.push(("step".into(), step.actors.join(",")));
             fields.extend(step.no_canary.map(|why| ("no_canary".into(), why)));
         }
         fields.extend(plan.reasons.into_iter().map(|why| ("because".into(), why)));
-        fields.extend(named(State::Added).map(|name| ("added".into(), name)));
-        fields.extend(named(State::Removed).map(|name| ("removed".into(), name)));
-        if found.main == State::Changed {
-            eprintln!("warning: code outside the actors differs too. The steps count on the old one, which processes keep until an ordinary release");
-        }
+        fields.extend(versions.named(State::Added).map(|name| ("added".into(), name)));
+        fields.extend(versions.named(State::Removed).map(|name| ("removed".into(), name)));
+        versions.warn();
         Ok(Reply { code: 0, status: "OK".into(), fields })
     }
 
@@ -676,7 +717,7 @@ mod unix {
         if verb == "inspect" {
             return if missed.is_empty() { result } else { Err(Failure::Several(2)) };
         }
-        let moves = ["stage", "traffic", "canary", "promote"].contains(&verb.as_str());
+        let moves = ["stage", "traffic", "canary", "promote", "release"].contains(&verb.as_str());
         let done = matches!(result, Ok(_) | Err(Failure::Several(0)));
         let incomplete = !missed.is_empty() || (moves && done && started_since(&options, name, timeout, &found)?);
         if !(done && incomplete) {
@@ -708,6 +749,9 @@ mod unix {
         let clients: Vec<_> = sockets.iter().map(|s| (s.as_str(), Client::to(s, timeout))).collect();
         if verb == "changed" {
             return changed(options, Some(&clients));
+        }
+        if verb == "release" {
+            return release::release(options, &clients, timeout);
         }
         // Kept until the process has loaded its own copy.
         let mut scratch = None;
