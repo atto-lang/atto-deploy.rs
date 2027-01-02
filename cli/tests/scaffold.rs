@@ -299,6 +299,7 @@ fn a_source_is_compared_with_what_processes_run() {
     let (v1, v2) = (source("v1.atto", 'a', '0'), source("v2.atto", 'c', '0'));
     let both = process("both", format!("main_code\t{}\n{}{}", hex('0'), cohort("Cart", 'a'), cohort("Log", 'b')));
     let newer = process("newer", format!("main_code\t{}\n{}{}", hex('0'), cohort("Cart", 'c'), cohort("Log", 'b')));
+    let foreign = process("foreign", format!("main_code\t{}\n{}{}", hex('1'), cohort("Cart", 'd'), cohort("Log", 'e')));
     let older = process("older", "cohort\tCart\nactor_type\tCart\nstable\thost\ncohort\tLog\nactor_type\tLog\nstable\thost\n".into());
     let changed = |source: &Path, more: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_atto-deploy"))
@@ -322,10 +323,16 @@ fn a_source_is_compared_with_what_processes_run() {
     let (code, text, warning) = changed(&source("v3.atto", 'a', '1'), &["--socket", both]);
     assert_eq!((code, text), (Some(0), reply("unchanged", "unchanged", "changed")));
     assert!(warning.contains("ordinary release"), "{warning}");
+    assert!(!warning.contains("all code differs"), "{warning}");
+    // Two sources go through one compiler, so only a process can be from another one.
+    let (code, text, warning) = changed(&v1, &["--socket", foreign.to_str().unwrap()]);
+    assert_eq!((code, text), (Some(0), reply("changed", "changed", "changed")));
+    assert!(warning.contains("another version of the compiler"), "{warning}");
     // An older runtime does not tell, so nothing is called unchanged.
     let (code, text, warning) = changed(&v1, &["--socket", older]);
     assert_eq!((code, text), (Some(0), reply("changed", "changed", "changed")));
     assert!(warning.contains("does not tell what code it runs for Cart, Log"), "{warning}");
+    assert!(!warning.contains("all code differs"), "{warning}");
     for refused in [&[][..], &["--from", old, "--service", "shop"], &["--socket", "/nonexistent/s"], &["--socket", both, "--cohort", "Cart"]] {
         let (code, text, _) = changed(&v1, refused);
         assert_eq!((code, text.as_str()), (Some(2), ""), "{refused:?}");
