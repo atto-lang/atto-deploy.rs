@@ -301,7 +301,7 @@ fn a_source_is_compared_with_what_processes_run() {
     };
     let cohort = |name: &str, code: char| format!("cohort\t{name}\nactor_type\t{name}\nstable\thost\ncandidate\tnone\nstable_code\t{}\n", hex(code));
     let (v1, v2) = (source("v1.atto", 'a', '0'), source("v2.atto", 'c', '0'));
-    let both = process("both", format!("main_code\t{}\n{}{}", hex('0'), cohort("Cart", 'a'), cohort("Log", 'b')));
+    let both = process("both", format!("runtime_code\t{}\nmain_code\t{}\n{}{}", hex('5'), hex('0'), cohort("Cart", 'a'), cohort("Log", 'b')));
     let newer = process("newer", format!("main_code\t{}\n{}{}", hex('0'), cohort("Cart", 'c'), cohort("Log", 'b')));
     let foreign = process("foreign", format!("main_code\t{}\n{}{}", hex('1'), cohort("Cart", 'd'), cohort("Log", 'e')));
     let older = process("older", "cohort\tCart\nactor_type\tCart\nstable\thost\ncohort\tLog\nactor_type\tLog\nstable\thost\n".into());
@@ -337,7 +337,14 @@ fn a_source_is_compared_with_what_processes_run() {
     assert_eq!((code, text), (Some(0), reply("changed", "changed", "changed")));
     assert!(warning.contains("does not tell what code it runs for Cart, Log"), "{warning}");
     assert!(!warning.contains("all code differs"), "{warning}");
-    for refused in [&[][..], &["--from", old, "--service", "shop"], &["--socket", "/nonexistent/s"], &["--socket", both, "--cohort", "Cart"]] {
+    // A new runtime needs an ordinary release. A process that does not tell counts as outdated.
+    let (same, other) = (hex('5'), hex('6'));
+    let all = reply("unchanged", "unchanged", "unchanged");
+    assert_eq!(changed(&v1, &["--socket", both, "--runtime", &same]), (Some(0), format!("{all}runtime\tunchanged\n"), String::new()));
+    assert_eq!(changed(&v1, &["--socket", both, "--runtime", &other]).1, format!("{all}runtime\tchanged\n"));
+    let (_, text, warning) = changed(&v2, &["--socket", both, "--socket", newer, "--runtime", &same]);
+    assert!(text.ends_with("runtime\tchanged\n") && warning.contains("newer does not tell which runtime"), "{text}{warning}");
+    for refused in [&[][..], &["--from", old, "--runtime", &same], &["--socket", both, "--runtime", "55"], &["--from", old, "--service", "shop"], &["--socket", "/nonexistent/s"], &["--socket", both, "--cohort", "Cart"]] {
         let (code, text, _) = changed(&v1, refused);
         assert_eq!((code, text.as_str()), (Some(2), ""), "{refused:?}");
     }

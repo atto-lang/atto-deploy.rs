@@ -71,9 +71,11 @@ pub fn versions(found: &[(&str, &Reply)]) -> String {
             line(format!("{verdict}\t{name}\t{}", version.text()), sockets);
         }
     };
-    if found.iter().any(|(_, reply)| reply.get("main_code").is_some()) {
-        let main = |reply: &Reply| reply.get("main_code").map_or(Version::Unknown, |code| Version::Code(code.into()));
-        stable("main", found.iter().map(|(socket, reply)| (*socket, main(reply))).collect());
+    for (name, key) in [("runtime", "runtime_code"), ("main", "main_code")] {
+        if found.iter().any(|(_, reply)| reply.get(key).is_some()) {
+            let code = |reply: &Reply| reply.get(key).map_or(Version::Unknown, |code| Version::Code(code.into()));
+            stable(name, found.iter().map(|(socket, reply)| (*socket, code(reply))).collect());
+        }
     }
     let mut names: Vec<&str> = Vec::new();
     for (key, value) in found.iter().flat_map(|(_, reply)| &reply.fields) {
@@ -135,6 +137,7 @@ mod tests {
         // While it changes, a process does not say what it runs.
         assert_eq!(of(&["cohort\tc\nstable\taa", "cohort\tc\nstable\tunknown"]), "differs\tc\timage:aa\t1 of 2\ta\ndiffers\tc\tunknown\t1 of 2\tb\n");
         assert_eq!(of(&["cohort\tc\nstable\taa", "pid\t1"]), "differs\tc\timage:aa\t1 of 2\ta\ndiffers\tc\tmissing\t1 of 2\tb\n");
+        assert_eq!(of(&["runtime_code\tee\nmain_code\taa", "runtime_code\tee\nmain_code\taa"]), "same\truntime\tee\t2 of 2\nsame\tmain\taa\t2 of 2\n");
         assert_eq!(of(&["main_code\taa", "pid\t1"]), "differs\tmain\taa\t1 of 2\ta\ndiffers\tmain\tunknown\t1 of 2\tb\n");
     }
 
