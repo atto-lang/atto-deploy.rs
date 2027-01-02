@@ -1,6 +1,6 @@
 //! Compile one `.atto` actor into an image that a running process can load.
 //!
-//! An Atto compiler does the code; clang links it.
+//! An Atto compiler does the code; clang links it, except for Java.
 //! The digest is computed from the bytes that were just linked, so it is what a
 //! build record would say, not a claim about somebody else's file.
 
@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Which compiler `Toolchain::compiler` is. A program loads only images of the
 /// kind of actors it was compiled with.
@@ -22,12 +22,15 @@ pub enum Kind {
     /// The Cranelift compiler, for the same programs as `Llvm`. Their images
     /// run in programs of either compiler.
     Cranelift,
+    /// The direct compiler of atto-source.java. Each actor has an image of its own,
+    /// which runs on any machine with the same version of Java programs.
+    Java,
 }
 
 pub struct Toolchain {
     pub kind: Kind,
     pub compiler: OsString,
-    /// Links the image. Must be able to read the compiler's LLVM IR, if it writes that.
+    /// Links the image, unless the compiler is Java. Must be able to read the compiler's LLVM IR, if it writes that.
     pub clang: OsString,
 }
 
@@ -43,8 +46,12 @@ pub struct Built {
 /// Build `source` into `out`, which must exist. Files are named after the source
 /// and the digest, so versions do not overwrite each other. With `upgrade_from`,
 /// the manifest of the version in use, the compiler refuses a state layout that
-/// cannot take over its actors.
-pub fn build(source: &Path, out: &Path, upgrade_from: Option<&Path>, tools: &Toolchain) -> Result<Built, String> {
+/// cannot take over its actors. `actor` is for Java only: the actor type that the
+/// image is for. Other images have all actors of the source.
+pub fn build(source: &Path, out: &Path, actor: Option<&str>, upgrade_from: Option<&Path>, tools: &Toolchain) -> Result<Built, String> {
+    if tools.kind == Kind::Java && actor.is_none() {
+        return Err("an image of a Java program has one actor type: name it with --cohort".into());
+    }
     if upgrade_from.is_some() && tools.kind != Kind::Contained {
         return Err("--upgrade-from is not for general actors: the process compares their state when the version is staged".into());
     }
@@ -56,9 +63,9 @@ pub fn build(source: &Path, out: &Path, upgrade_from: Option<&Path>, tools: &Too
     // the image, and the same source must give the same digest.
     let work = out.join(format!(".{stem}-{}", std::process::id()));
     fs::create_dir(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    let result = build_in(&work, &source, old.as_deref(), tools).and_then(|sha256| {
+    let result = build_in(&work, &source, actor, old.as_deref(), tools).and_then(|sha256| {
         let named = |extension: &str| out.join(format!("{stem}-{}.{extension}", &sha256[..12]));
-        let built = Built { image: named("so"), manifest: (tools.kind == Kind::Contained).then(|| named("manifest")), sha256: sha256.clone() };
+        let built = Built { image: named(if tools.kind == Kind::Java { "image" } else { "so" }), manifest: (tools.kind == Kind::Contained).then(|| named("manifest")), sha256: sha256.clone() };
         let keep = |from: &str, to: &Path| fs::rename(work.join(from), to).map_err(|e| format!("{}: {e}", to.display()));
         if let Some(manifest) = &built.manifest {
             keep(MANIFEST, manifest)?;
@@ -79,14 +86,19 @@ const IMAGE: &str = "actor.so";
 const GENERAL_ACTORS: [&str; 3] =
     ["oreslang_source_mail_actor_count_v1", "oreslang_source_mail_actor_table_v1", "atto_source_mail_contract_table_v1"];
 
-fn build_in(work: &Path, source: &Path, upgrade_from: Option<&Path>, tools: &Toolchain) -> Result<String, String> {
-    if tools.kind == Kind::Contained {
-        contained(work, source, upgrade_from, tools)?;
-    } else {
-        general(work, source, tools)?;
+fn build_in(work: &Path, source: &Path, actor: Option<&str>, upgrade_from: Option<&Path>, tools: &Toolchain) -> Result<String, String> {
+    match tools.kind {
+        Kind::Contained => contained(work, source, upgrade_from, tools)?,
+        Kind::Llvm | Kind::Cranelift => general(work, source, tools)?,
+        Kind::Java => {
+            let mut compile = Command::new(&tools.compiler);
+            compile.arg("build-actor-image-v1").arg(source).arg(actor.unwrap_or_default()).arg(work.join(IMAGE));
+            // It prints the digest, which is computed here too.
+            run(compile.stdout(Stdio::null()), "the compiler")?;
+        }
     }
-    let bytes = fs::read(work.join(IMAGE)).map_err(|e| format!("clang wrote no image: {e}"))?;
-    if tools.kind != Kind::Contained {
+    let bytes = fs::read(work.join(IMAGE)).map_err(|e| format!("the build wrote no image: {e}"))?;
+    if matches!(tools.kind, Kind::Llvm | Kind::Cranelift) {
         let has = |name: &&str| bytes.windows(name.len()).any(|part| part == name.as_bytes());
         if !GENERAL_ACTORS.iter().all(has) {
             return Err(format!("{} has no general actors to load", source.display()));
@@ -124,7 +136,7 @@ pub fn describe(source: &Path, kind: Kind, compiler: &OsString) -> Result<String
     let verb = match kind {
         Kind::Contained => return Err("only programs with general actors have code digests".into()),
         Kind::Llvm => "--print-actor-code-v1",
-        Kind::Cranelift => "print-actor-code-v1",
+        Kind::Cranelift | Kind::Java => "print-actor-code-v1",
     };
     let output = Command::new(compiler).arg(verb).arg(source).output().map_err(|e| format!("cannot run {}: {e}", compiler.to_string_lossy()))?;
     if !output.status.success() {

@@ -161,6 +161,8 @@ impl Shop {
         let tables = "oreslang_source_mail_actor_count_v1 oreslang_source_mail_actor_table_v1 atto_source_mail_contract_table_v1";
         script("llvm", &format!("case \"$1\" in --print-actor-code-v1) cat \"$2\";; --emit-nominal-llvm-v1) {{ cat \"$2\"; echo {tables}; }} >\"$4\";; *) exit 9;; esac"));
         script("clang", r#"while [ "$1" != -o ]; do in="$1"; shift; done; cat "$in" >"$2""#);
+        // Its image names the one actor that it is for.
+        script("java", "case \"$1\" in print-actor-code-v1) cat \"$2\";; build-actor-image-v1) echo digest; { cat \"$2\"; echo \"only $3\"; } >\"$4\";; *) exit 9;; esac");
         Self { dir, processes: BTreeMap::new() }
     }
 
@@ -205,7 +207,7 @@ impl Shop {
         for name in self.processes.keys() {
             command.arg("--socket").arg(path(name));
         }
-        let out = command.env("ATTO_LLVM", path("llvm")).env("CLANG", path("clang")).output().unwrap();
+        let out = command.env("ATTO_LLVM", path("llvm")).env("ATTO_JAVA", path("java")).env("CLANG", path("clang")).output().unwrap();
         (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
     }
 
@@ -309,6 +311,27 @@ fn a_canary_that_fails_ends_the_release() {
     for name in ["a", "b"] {
         assert_eq!(shop.ran(name), with_canary("Cart"));
     }
+}
+
+#[test]
+fn each_step_of_a_java_program_has_its_own_image() {
+    let mut shop = Shop::new("java");
+    let v1 = shop.two_versions();
+    shop.start("a", &v1);
+    // No clang is needed.
+    fs::remove_file(shop.dir.join("clang")).unwrap();
+    let (code, text) = shop.release("v1", "v2", &["--compiler", "atto-java"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(shop.ran("a"), [step("Payment"), step("Cart")].concat());
+    for actor in ["Payment", "Cart"] {
+        let image = shop.processes["a"].lock().unwrap().cohorts[actor].stable.clone().unwrap().1;
+        assert!(image.ends_with(&format!("only {actor}\n")), "{image}");
+    }
+    // A build that fails for a later step stops everything.
+    fs::write(shop.dir.join("java"), "#!/bin/sh\ncase \"$1 $3\" in print*) cat \"$2\";; *Cart) cat \"$2\" >\"$4\";; *) echo broken >&2; exit 1;; esac\n").unwrap();
+    let (code, text) = shop.release("v2", "v1", &["--compiler", "atto-java"]);
+    assert!(code == Some(2) && text.contains("broken"), "{text}");
+    assert!(shop.ran("a").is_empty());
 }
 
 #[test]

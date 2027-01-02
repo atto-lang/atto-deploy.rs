@@ -312,7 +312,7 @@ mod unix {
             let extra: &[&str] = match verb {
                 "keygen" => &["--out", "--name"],
                 "sign" => &["--key", "--cohort", "--sha256"],
-                "build" => &["--source", "--compiler", "--out", "--upgrade-from"],
+                "build" => &["--source", "--compiler", "--cohort", "--out", "--upgrade-from"],
                 "changed" | "plan" => &["--from", "--source", "--compiler"],
                 "release" => &["--from", "--source", "--compiler", "--drain-policy", "--sign-with", "--steps", "--samples", "--step-timeout"],
                 "inspect" => &[],
@@ -361,6 +361,10 @@ mod unix {
             let mut named = self.0.clone();
             named.entry("--compiler".into()).or_insert_with(|| "atto-llvm".into());
             Self(named, Vec::new(), Vec::new())
+        }
+
+        fn java(&self) -> bool {
+            self.0.get("--compiler").is_some_and(|name| name == "atto-java")
         }
 
         fn need(&self, name: &str) -> Result<&str, Failure> {
@@ -619,18 +623,20 @@ mod unix {
         match options.0.get("--compiler").map(String::as_str) {
             None | Some("atto-llvm") => Ok((Kind::Llvm, tool("ATTO_LLVM", "atto-llvm"))),
             Some("atto-cranelift") => Ok((Kind::Cranelift, tool("ATTO_CRANELIFT", "attoc-cranelift"))),
-            Some(other) => Err(Failure::NoAction(format!("--compiler is atto-llvm or atto-cranelift, not '{other}'"))),
+            Some("atto-java") => Ok((Kind::Java, tool("ATTO_JAVA", "atto-java"))),
+            Some(other) => Err(Failure::NoAction(format!("--compiler is atto-llvm, atto-cranelift or atto-java, not '{other}'"))),
         }
     }
 
-    fn build_source(options: &Options, out: &Path) -> Result<Built, Failure> {
+    /// `actor` is the type that the version is for. Only a Java image depends on it.
+    fn build_source(options: &Options, out: &Path, actor: Option<&str>) -> Result<Built, Failure> {
         let (kind, compiler) = match options.0.get("--compiler").map(String::as_str) {
             None => (Kind::Contained, tool("ATTOLANG_LLVMC", "oreslang-llvmc")),
             Some(_) => compiler(options)?,
         };
         let tools = Toolchain { kind, compiler, clang: tool("CLANG", "clang") };
         let old = options.0.get("--upgrade-from").map(Path::new);
-        build(Path::new(options.need("--source")?), out, old, &tools).map_err(Failure::NoAction)
+        build(Path::new(options.need("--source")?), out, actor, old, &tools).map_err(Failure::NoAction)
     }
 
     fn built_reply(built: &Built) -> Reply {
@@ -665,7 +671,11 @@ mod unix {
         let options = Options::parse(verb, rest).map_err(Failure::NoAction)?;
         let out = options.0.get("--out").map(PathBuf::from);
         if verb == "build" {
-            return Ok(built_reply(&build_source(&options, &out.unwrap_or_else(|| ".".into()))?));
+            let actor = options.0.get("--cohort").map(String::as_str);
+            if actor.is_some() && !options.java() {
+                return Err(Failure::NoAction("'build' takes --cohort only with --compiler atto-java: other images have all actors".into()));
+            }
+            return Ok(built_reply(&build_source(&options, &out.unwrap_or_else(|| ".".into()), actor)?));
         }
         if verb == "changed" && options.0.contains_key("--from") {
             if !options.1.is_empty() || options.0.contains_key("--service") {
@@ -808,13 +818,13 @@ mod unix {
             *key_argument = resolved;
         }
         if from_source {
-            options.need("--cohort")?;
-            same_platform(&clients)?;
+            let actor = options.need("--cohort")?;
+            same_platform(options, &clients)?;
             let out = match out {
                 Some(out) => out,
                 None => scratch.insert(Scratch::new()?).0.clone(),
             };
-            let built = build_source(options, &out)?;
+            let built = build_source(options, &out, Some(actor))?;
             eprintln!("built {}", built.sha256);
             // Another version may have been promoted during the build.
             let key_argument = position()?;
@@ -1022,8 +1032,11 @@ mod unix {
         }
     }
 
-    /// The compiler builds for this machine only.
-    fn same_platform(clients: &Clients) -> Result<(), Failure> {
+    /// The compiler builds for this machine only, unless it is Java.
+    fn same_platform(options: &Options, clients: &Clients) -> Result<(), Failure> {
+        if options.java() {
+            return Ok(());
+        }
         let here = std::process::Command::new("uname").arg("-sm").output();
         let here = here.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
         for ((socket, _), there) in clients.iter().zip(at_once(clients, Client::platform)) {
