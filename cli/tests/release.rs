@@ -20,12 +20,35 @@ struct Cohort {
     /// How often `inspect` still shows old work after the actors got the candidate.
     drains: u64,
     left: u64,
+    canary: Option<Canary>,
+    /// The step in which a canary finds a failure.
+    fails_in: usize,
+}
+
+#[derive(Clone)]
+struct Canary {
+    phase: &'static str,
+    step: usize,
+    steps: usize,
+}
+
+impl Cohort {
+    fn begin(&mut self, step: usize, steps: usize) {
+        let failed = step == self.fails_in;
+        self.canary = Some(Canary { phase: if failed { "rolled-back" } else { "running" }, step, steps });
+        if failed {
+            self.candidate = None;
+        }
+        self.left = if step == steps && !failed { self.drains } else { 0 };
+    }
 }
 
 struct State {
     started: String,
     cohorts: BTreeMap<String, Cohort>,
     sequence: u64,
+    /// Does not know canaries that a command holds.
+    old_runtime: bool,
     /// The changes that ran, as `VERB COHORT`.
     ran: Vec<String>,
 }
@@ -40,12 +63,17 @@ impl State {
         let fields: Vec<&str> = request.trim_end().split('\t').collect();
         let (verb, name) = (fields[1], fields.get(2).copied().unwrap_or(""));
         if verb == "inspect" {
-            let mut text = format!("pid\t7\ndrain_policy\t1\nmain_code\t{}\n", code(&self.started, "main"));
+            let held = if self.old_runtime { "" } else { "held_canary\t1\n" };
+            let mut text = format!("pid\t7\ndrain_policy\t1\n{held}main_code\t{}\n", code(&self.started, "main"));
             for (name, c) in &mut self.cohorts {
                 let digest = |v: &Option<(String, String)>, none: &str| v.as_ref().map_or(none.to_string(), |v| v.0.clone());
                 let runs = c.stable.as_ref().map_or(&self.started, |v| &v.1);
                 text += &format!("cohort\t{name}\nactor_type\t{name}\nepoch\t{}\ncandidate_bps\t{}\ncandidate_unhealthy\t0\ndraining\t{}\n", c.epoch, c.bps, c.left);
                 text += &format!("stable\t{}\ncandidate\t{}\nstable_code\t{}\n", digest(&c.stable, "host"), digest(&c.candidate, "none"), code(runs, name));
+                if let Some(k) = &c.canary {
+                    let (running, failures) = (u8::from(k.phase == "running"), u8::from(k.phase == "rolled-back"));
+                    text += &format!("canary\t{}\ncanary_step\t{}/{}\ncanary_samples\t5\ncanary_failures\t{failures}\ncanary_waiting\t{running}\n", k.phase, k.step, k.steps);
+                }
                 c.left = c.left.saturating_sub(1);
             }
             return format!("0\tOK\n{text}");
@@ -55,11 +83,13 @@ impl State {
             self.sequence += 1;
             return format!("0\tOK\noperation\t7:{}\n", self.sequence);
         }
-        assert_eq!(fields[5], c.epoch.to_string(), "{request}");
+        // The one change that holds at any epoch.
+        assert!(verb == "canary-cancel" || fields[5].trim_end() == c.epoch.to_string(), "{request}");
         let busy = match verb {
             "stage" => {
                 assert!(c.candidate.is_none());
                 c.candidate = Some((fields[6].into(), fs::read_to_string(fields[7]).unwrap()));
+                c.canary = None;
                 false
             }
             "traffic" => {
@@ -70,6 +100,28 @@ impl State {
             "promote" => {
                 assert_eq!((c.bps, c.left), (10_000, 0), "promoted before the old work had ended");
                 (c.stable, c.bps) = (c.candidate.take(), 0);
+                false
+            }
+            "canary-start" => {
+                assert!(c.candidate.is_some() && c.bps == 0 && fields[7].trim_end() == "5,9000,0,held", "{request}");
+                c.begin(1, fields[6].split(',').count());
+                false
+            }
+            "canary-continue" => {
+                let k = c.canary.clone().unwrap();
+                assert_eq!(k.phase, "running");
+                if k.step < k.steps {
+                    c.begin(k.step + 1, k.steps);
+                } else {
+                    assert_eq!(c.left, 0, "promoted before the old work had ended");
+                    c.stable = c.candidate.take();
+                    c.canary = Some(Canary { phase: "promoted", ..k });
+                }
+                false
+            }
+            "canary-cancel" => {
+                c.canary.as_mut().unwrap().phase = "rolled-back";
+                (c.candidate, c.left) = (None, 0);
                 false
             }
             "abort" if c.left > 0 => {
@@ -132,7 +184,7 @@ impl Shop {
 
     fn start(&mut self, name: &'static str, source: &str) {
         let cohorts = ["Cart", "Payment", "Log"].map(|n| (n.to_string(), Cohort { epoch: 1, ..Cohort::default() })).into();
-        let state = Arc::new(Mutex::new(State { started: source.into(), cohorts, sequence: 0, ran: Vec::new() }));
+        let state = Arc::new(Mutex::new(State { started: source.into(), cohorts, sequence: 0, old_runtime: false, ran: Vec::new() }));
         let listener = UnixListener::bind(self.dir.join(name)).unwrap();
         self.processes.insert(name, state.clone());
         std::thread::spawn(move || {
@@ -141,7 +193,7 @@ impl Shop {
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
                 let answer = state.lock().unwrap().answer(&line);
-                write!(stream, "atto-deploy-control/1\t{answer}end\n").unwrap();
+                writeln!(stream, "atto-deploy-control/1\t{answer}end").unwrap();
             }
         });
     }
@@ -200,6 +252,62 @@ fn a_release_goes_step_by_step_and_back() {
     assert_eq!(code, Some(0), "{text}");
     for name in ["a", "b"] {
         assert_eq!(shop.ran(name), [step("Cart"), step("Payment")].concat());
+    }
+}
+
+const CANARY: [&str; 6] = ["--steps", "10,100", "--samples", "5", "--step-timeout", "9"];
+
+fn with_canary(actor: &str) -> [String; 4] {
+    ["stage", "canary-start", "canary-continue", "canary-continue"].map(|verb| format!("{verb} {actor}"))
+}
+
+#[test]
+fn each_type_starts_with_a_canary() {
+    let mut shop = Shop::new("canary");
+    let v1 = shop.two_versions();
+    shop.start("a", &v1);
+    shop.start("b", &v1);
+    // The stand-in refuses a promotion before this work has ended.
+    shop.set("b", "Payment", |c| c.drains = 4);
+    let (code, text) = shop.release("v1", "v2", &CANARY);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("waiting: ") && text.contains("still finish old work"), "{text}");
+    assert!(text.contains("released\tPayment\nreleased\tCart\n"), "{text}");
+    for name in ["a", "b"] {
+        assert_eq!(shop.ran(name), [with_canary("Payment"), with_canary("Cart")].concat());
+    }
+    let (code, text) = shop.release("v1", "v2", &CANARY);
+    assert!(code == Some(0) && text.contains("nothing to do"), "{text}");
+}
+
+#[test]
+fn a_canary_that_fails_ends_the_release() {
+    let mut shop = Shop::new("fails");
+    let v1 = shop.two_versions();
+    shop.start("a", &v1);
+    shop.start("b", &v1);
+    shop.set("b", "Payment", |c| c.fails_in = 1);
+    let (code, text) = shop.release("v1", "v2", &CANARY);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("the canary of Payment did not pass") && text.contains("Payment, Cart kept the old version"), "{text}");
+    shop.set("b", "Payment", |c| c.fails_in = 0);
+    shop.set("a", "Cart", |c| c.fails_in = 2);
+    for name in ["a", "b"] {
+        assert!(shop.ran(name).iter().all(|r| r.ends_with("Payment")));
+        assert_eq!(shop.candidates(name), 0);
+    }
+    let (code, text) = shop.release("v1", "v2", &CANARY);
+    assert_eq!(code, Some(4), "{text}");
+    assert!(text.contains("Cart kept the old version") && text.contains("Payment have the new version"), "{text}");
+    assert_eq!(shop.candidates("a") + shop.candidates("b"), 0);
+    // It goes on with the type that failed.
+    shop.set("a", "Cart", |c| c.fails_in = 0);
+    shop.ran("a");
+    shop.ran("b");
+    let (code, text) = shop.release("v1", "v2", &CANARY);
+    assert_eq!(code, Some(0), "{text}");
+    for name in ["a", "b"] {
+        assert_eq!(shop.ran(name), with_canary("Cart"));
     }
 }
 
@@ -269,6 +377,12 @@ fn nothing_changes_unless_every_process_fits() {
     };
     refused(&shop, "main", "v2", &[], "runs other code outside the actors");
     refused(&shop, "v1", "v2", &["--step-timeout", "0"], "--step-timeout needs");
+    refused(&shop, "v1", "v2", &["--samples", "5"], "--samples belongs to a canary");
+    refused(&shop, "v1", "v2", &["--steps", "10,100"], "--samples is required");
+    refused(&shop, "v1", "v2", &["--steps", "10,50", "--samples", "5"], "--steps needs");
+    shop.processes["a"].lock().unwrap().old_runtime = true;
+    refused(&shop, "v1", "v2", &CANARY, "cannot take part in a canary");
+    shop.processes["a"].lock().unwrap().old_runtime = false;
     shop.set("a", "Cart", |c| c.candidate = Some(("f".repeat(64), other.clone())));
     refused(&shop, "v1", "v2", &[], "a version of Cart is staged already");
     shop.set("a", "Cart", |c| c.candidate = None);
