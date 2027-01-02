@@ -177,7 +177,7 @@ An actor changes after its old work has ended: the receives that have begun, wit
 - **`roll-back`**: the actor keeps its old code and all of its work. It counts as unhealthy. An actor that always has an open receive, for example one that waits for the next event in a loop, never changes this way.
 - **`cancel`**: its receives are cancelled, with their cleanup, and the old messages are lost, although their senders were told that they had arrived. Then it changes. `inspect` counts both, see below.
 
-Without the option, the process does what it was started with (`--actor-drain-policy`, or `SourceActorDeploy.DrainPolicy` in .NET, and `roll-back` without that).
+Without the option, the process does what it was started with (`--actor-drain-policy`, with `=` before the value in Java, or `SourceActorDeploy.DrainPolicy` in .NET, and `roll-back` without that).
 
 A program that was built with an older runtime, from before atto-source.llvm #2894 (2027-01-01), waits for receives only if the state fields differ.
 
@@ -291,14 +291,14 @@ Java and .NET programs have the same control socket, and the commands above work
 
 | | .NET | Java |
 |---|---|---|
-| Ordinary actors | Yes | Groups that a host program in Java creates |
+| Ordinary actors | Yes | Yes, in programs compiled with `ActorProgramAotCli`, and groups that a host program in Java creates |
 | HTTP actors | Yes | Yes |
 | Saved actors | Yes, also in NativeAOT programs | Yes |
 | `--source` | No, build the image first | No, build the image first |
-| `--key-argument` | Yes, for ordinary actors | No |
-| `--drain-policy` | Yes, for ordinary actors | No |
+| `--key-argument` | Yes, for ordinary actors | Yes, for ordinary actors of compiled programs |
+| `--drain-policy` | Yes, for ordinary actors | Yes, for ordinary actors of compiled programs |
 
-Except for saved actors, .NET images need the JIT. How a program opens the socket: atto-source.net `docs/GENERAL_ACTOR_UPGRADE_V1.md` and `docs/DURABLE_KEYED_ACTORS_V1.md`, and atto-source.java #4230, #4245 and #4217.
+Except for saved actors, .NET images need the JIT. How a program opens the socket: atto-source.net `docs/GENERAL_ACTOR_UPGRADE_V1.md` and `docs/DURABLE_KEYED_ACTORS_V1.md`, and atto-source.java `docs/SOURCE_ACTOR_HOT_UPGRADE_V1.md`.
 
 Limits: you list the machines yourself, and Unix only. A promoted version survives a restart only if the process has a store; `inspect` shows `after_restart`, and `promote` prints a warning on stderr (exit status still 0) when a restart would run something else. The endpoint and its wire format are documented in atto-source.llvm `docs/ATTO_DEPLOY_CONTROL_V1.md`. The command parses its own arguments; it does not use flags-2-env yet.
 
