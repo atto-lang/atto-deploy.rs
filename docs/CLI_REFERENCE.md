@@ -285,7 +285,7 @@ atto-deploy compare --cohort Payment --source shop-v2.atto --compiler atto-crane
 - **What is not noticed.** Printed lines are not compared, and neither are `init`, `on_start` and `tear_down`.
 - **Cost.** A compared message takes the time of both versions, and the actor handles nothing else meanwhile. `--every 10` takes one message in ten. An actor whose mailbox is more than half full is left alone. A new version that never ends a message would stop its actor, as it would after the deploy.
 - **In several processes** each one compares `--samples` messages, and the last block adds them up.
-- **Which programs.** Those with general actors whose version was built by atto-source.cranelift. `inspect` shows `compare 1` for a process that can do it.
+- **Which programs.** Those with general actors whose version was built by atto-source.cranelift, or by atto-source.llvm from 2 January 2027 on. `inspect` shows `compare 1` for a process that can do it.
 
 ## Automatic canary
 
