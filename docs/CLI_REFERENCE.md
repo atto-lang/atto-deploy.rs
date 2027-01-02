@@ -142,6 +142,7 @@ atto-deploy release --service shop --from ../running/shop.atto --source shop.att
 
 - `--steps` and `--samples` mean the same as for [`canary`](#automatic-canary), for one process too. `--step-timeout` is then the time for each percentage.
 - **One failure ends the release.** The type gets its old version back in all processes. There is no `--failures`: an actor that could not change counts as a failure too, and the next type may send it messages that it cannot read.
+- **A busy actor can end before its canary looks.** An actor that fails four times in ten seconds ends, also on a version that a canary is trying. The canary takes the version back, but that actor is gone. atto-source.llvm #2907 (open on 2027-01-02) makes the actor go back to its old version instead.
 - **The last percentage also waits for old work.** The version is promoted only when every actor has changed, in all processes.
 - **A type that gets too few messages does not pass.** Its step runs out of time. Choose `--samples` for the quietest type that changes, or release without `--steps`. If no actor of the type is chosen in a step, that step passes at once.
 - **Some types cannot have a canary.** `plan` marks them with `no_canary`: old and new actors of the type must not run side by side for long. They change at once, with a warning.
