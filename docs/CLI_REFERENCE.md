@@ -76,7 +76,7 @@ Each `changed` type is a cohort to `stage`.
 - The compiler gives the code of each type a SHA-256 and writes it into programs and images. It covers everything that the code can reach: its own functions, shared ones, constants, state and messages. So a change in a shared function names every type that uses it. Comments, unused functions and names of functions do not count.
 - `main` is the code outside the actors. A running process keeps the old one, so if it changed you also need an ordinary release. `added` types need one too, if `main` is to start them.
 - **When in doubt it says `changed`.** If the types stand in another order, those that start actors count as changed. More code in `main` changes only `main`.
-- Use the compiler that compiled the processes, in the same version. Another one may generate other code, and then types count as changed. The reverse also exists: a change that is only in the optimizer, the runtime or the linker is not seen.
+- Use the compiler that compiled the processes, in the same version. Another one may generate other code, and then types count as changed. If all code differs, a warning says that this may be why. The reverse also exists: a change that is only in the optimizer, the runtime or the linker is not seen.
 - With several processes, what differs in one of them is `changed`. Only the version in use counts, not a candidate.
 - A process that was built by an older compiler does not tell what code it runs. Its types all count as `changed`, and a warning says so. Compare two sources then: `--from` takes the one that was released.
 
@@ -143,7 +143,6 @@ atto-deploy release --service shop --from ../running/shop.atto --source shop.att
 
 - `--steps` and `--samples` mean the same as for [`canary`](#automatic-canary), for one process too. `--step-timeout` is then the time for each percentage.
 - **One failure ends the release.** The type gets its old version back in all processes. There is no `--failures`: an actor that could not change counts as a failure too, and the next type may send it messages that it cannot read.
-- **A busy actor can end before its canary looks.** An actor that fails four times in ten seconds ends, also on a version that a canary is trying. The canary takes the version back, but that actor is gone. atto-source.llvm #2907 (open on 2027-01-02) makes the actor go back to its old version instead.
 - **The last percentage also waits for old work.** The version is promoted only when every actor has changed, in all processes.
 - **A type that gets too few messages does not pass.** Its step runs out of time. Choose `--samples` for the quietest type that changes, or release without `--steps`. If no actor of the type is chosen in a step, that step passes at once.
 - **Some types cannot have a canary.** `plan` marks them with `no_canary`: old and new actors of the type must not run side by side for long. They change at once, with a warning.
