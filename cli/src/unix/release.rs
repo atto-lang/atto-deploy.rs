@@ -72,12 +72,19 @@ pub(super) fn release(options: &Options, clients: &Clients, timeout: Duration) -
     }
     versions.warn();
 
-    same_platform(clients)?;
+    same_platform(options, clients)?;
     let scratch = Scratch::new()?;
-    let built = build_source(&options.with_compiler(), &scratch.0)?;
-    eprintln!("built {}", built.sha256);
+    let options = options.with_compiler();
+    // One image has all actors, except for Java. All are built before the first change.
+    let mut images: Vec<Built> = Vec::new();
+    for actor in actors.iter().take(if options.java() { actors.len() } else { 1 }) {
+        let built = build_source(&options, &scratch.0, Some(actor))?;
+        eprintln!("built {}", built.sha256);
+        images.push(built);
+    }
 
     for (at, (step, actor)) in plan.steps.iter().zip(&actors).enumerate() {
+        let built = images.get(at).unwrap_or(&images[0]);
         let sockets: Vec<&str> = clients.iter().zip(&behind).filter(|(_, done)| **done <= at).map(|((socket, _), _)| *socket).collect();
         if sockets.is_empty() {
             continue;
