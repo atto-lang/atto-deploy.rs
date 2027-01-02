@@ -98,7 +98,14 @@ Each `changed` type is a cohort to `stage`.
 - `main` is the code outside the actors. A running process keeps the old one, so if it changed you also need an ordinary release. `added` types need one too, if `main` is to start them.
 - **When in doubt it says `changed`.** If the types stand in another order, those that start actors count as changed. More code in `main` changes only `main`.
 - Use the compiler that compiled the processes, in the same version. Another one may generate other code, and then types count as changed. If all code differs, a warning says that this may be why. The reverse also exists: a change that is only in the runtime or in the C compiler is not seen, unless you ask with `--runtime`.
-- **`--runtime HEX`** also compares the runtime that the processes were built with, and prints `runtime changed` or `runtime unchanged`. An image cannot bring a new runtime, so if it changed, you need an ordinary release. For programs of the LLVM and Cranelift compilers, `scripts/runtime-code.sh` in a checkout of atto-source.llvm prints the digest. It covers the runtime's sources, the C compilers and the build flags, but not the linker. Programs of other compilers, and older ones, do not tell: they count as changed, with a warning.
+- **`--runtime HEX`** also compares the runtime that the processes were built with, and prints `runtime changed` or `runtime unchanged`. An image cannot bring a new runtime, so if it changed, you need an ordinary release. A process whose runtime is too old to tell counts as changed, with a warning. This prints the digest of the runtime that a new build gets:
+
+  | Compiler | Command | Covers |
+  | --- | --- | --- |
+  | LLVM, Cranelift | `scripts/runtime-code.sh cli`, or `http` for an HTTP server, in a checkout of atto-source.llvm | the runtime's sources, the C compilers and the build flags, not the linker |
+  | .NET | `oresnet print-runtime-code-v1` | the runtime's assemblies, not .NET itself |
+  | Java | `atto-java print-runtime-code-v1` | the runtime's class files, not the JVM |
+
 - With several processes, what differs in one of them is `changed`. Only the version in use counts, not a candidate.
 - A process that was built by an older compiler does not tell what code it runs. Its types all count as `changed`, and a warning says so. Compare two sources then: `--from` takes the one that was released.
 
