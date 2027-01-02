@@ -25,3 +25,5 @@ pub mod service;
 pub mod sign;
 #[cfg(unix)]
 pub mod ssh;
+#[cfg(unix)]
+pub mod versions;
