@@ -176,11 +176,12 @@ mod unix {
     use atto_deploy_core::plan::{self, Messages, Plan};
     use atto_deploy_core::service;
     use atto_deploy_core::sign::{is_signature, Key as SigningKey};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsString;
     use std::os::unix::fs::DirBuilderExt;
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
+    use std::sync::Mutex;
     use std::time::Duration;
 
     const RESENDS: u32 = 3;
@@ -265,6 +266,16 @@ mod unix {
             other => other,
         };
         Some(format!("warning: promoted, but after a restart this process would run {next}"))
+    }
+
+    /// One command can promote many types, and this is about the process.
+    fn warn_once(socket: &str, promoted: &Reply) {
+        static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+        if let Some(warning) = restart_warning(promoted) {
+            if WARNED.lock().expect("no panic while it is held").insert(socket.into()) {
+                eprintln!("{socket}: {warning}");
+            }
+        }
     }
 
     fn accept(reply: Reply) -> Result<Reply, Failure> {
@@ -837,7 +848,7 @@ mod unix {
     /// waits after a step; this command releases the step when all have passed
     /// it. Without this command every process rolls back by itself.
     ///
-    /// With `settled`, the last step also needs every actor to have changed, in all
+    /// With `settled`, as in a release, the last step also needs every actor to have changed, in all
     /// processes. An actor that is still busy with old work does not fail a canary, but
     /// after the promotion it could no longer be taken back.
     fn canary_together(clients: &Clients, cohort: &str, change: &Change, settled: bool) -> Result<Reply, Failure> {
@@ -924,7 +935,7 @@ mod unix {
                 _ => {}
             });
         }
-        summary(clients, cohort)
+        summary(clients, cohort, settled)
     }
 
     /// A release needs no line on the screen and no resending.
@@ -934,8 +945,9 @@ mod unix {
         }
     }
 
-    /// How a canary ended in each process, once it has ended.
-    fn summary(clients: &Clients, cohort: &str) -> Result<Reply, Failure> {
+    /// How a canary ended in each process, once it has ended. With `brief`, a process
+    /// that promoted the version is not described.
+    fn summary(clients: &Clients, cohort: &str, brief: bool) -> Result<Reply, Failure> {
         let ended = |client: &Client| {
             for _ in 0..50 {
                 match client.inspect() {
@@ -958,9 +970,11 @@ mod unix {
             println!("outcome\t{phase}");
             promoted += usize::from(phase == "promoted");
             let reply = Reply { fields: reply.cohort(cohort).unwrap_or_default().to_vec(), ..reply };
-            print(&reply);
-            if let Some(warning) = restart_warning(&reply).filter(|_| phase == "promoted") {
-                eprintln!("{socket}: {warning}");
+            if !brief || phase != "promoted" {
+                print(&reply);
+            }
+            if phase == "promoted" {
+                warn_once(socket, &reply);
             }
         }
         eprintln!("{promoted} of {} processes promoted the new version", clients.len());
@@ -1159,6 +1173,11 @@ mod unix {
     }
 
     fn several(clients: &Clients, cohort: &str, change: &Change) -> Result<Reply, Failure> {
+        change_all(clients, cohort, change, false)
+    }
+
+    /// With `brief`, a process that has the change is not described.
+    fn change_all(clients: &Clients, cohort: &str, change: &Change, brief: bool) -> Result<Reply, Failure> {
         let results = if is_rollback(change) {
             // At once, so that a process that hangs delays only itself.
             at_once(clients, |client| {
@@ -1192,12 +1211,21 @@ mod unix {
         };
         let mut have = 0;
         for ((socket, _), result) in clients.iter().zip(&results) {
+            if let (true, Ok(reply)) = (brief, result) {
+                have += 1;
+                if let (Change::Promote, Some(reply)) = (change, reply) {
+                    warn_once(socket, reply);
+                }
+                continue;
+            }
             have += usize::from(report(socket, result));
         }
         for (socket, _) in &clients[results.len()..] {
             println!("process\t{socket}\noutcome\tnot tried");
         }
-        eprintln!("{have} of {} processes have the change", clients.len());
+        if !brief || have < clients.len() {
+            eprintln!("{have} of {} processes have the change", clients.len());
+        }
         let unknown = results.iter().any(|r| matches!(r, Err(Failure::Unknown(_))));
         let refused = results.iter().any(|r| matches!(r, Err(Failure::Refused(_))));
         Err(Failure::Several(match have {

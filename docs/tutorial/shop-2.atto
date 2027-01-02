@@ -1,0 +1,77 @@
+// An online shop, for docs/TUTORIAL.md. `Customer` takes orders, `Stock` counts
+// what is left, `Receipts` prints, and `Visits` counts visits.
+define enum Count { Take { item: int, amount: int } }
+define enum Line { Sold { item: int, amount: int }, Priced { item: int, amount: int, cents: int } }
+define enum Order { Buy { item: int, amount: int } }
+
+define actor Visits as
+  state { let int seen = 0; }
+  receive(ActorMail<int> mail): void using state.write {
+    val seen = self.handle_state(critical-write |s| -> { set s.seen <- s.seen + mail.value; return s.seen; });
+    stdio.println("visits " + to_string(seen));
+  }
+end
+
+define actor Receipts as
+  receive(ActorMail<Line> mail): void {
+    do match mail.value over
+      on Sold { item, amount } -> { stdio.println("receipt: " + to_string(amount) + " of item " + to_string(item)); }
+      on Priced { item, amount, cents } -> { stdio.println("receipt: " + to_string(amount) + " of item " + to_string(item) + " for " + to_string(cents * amount) + " cents"); }
+    end
+  }
+end
+
+define actor Stock as
+  state { let int left = 1000; }
+  receive(ActorMail<Count> mail): void using state.write {
+    do match mail.value over
+      on Take { item, amount } -> {
+        val left = self.handle_state(critical-write |s| -> { set s.left <- s.left - amount; return s.left; });
+        stdio.println("stock: " + to_string(left) + " items left");
+      }
+    end
+  }
+end
+
+define actor Customer as
+  state {
+    val ActorRef<Stock> stock;
+    val ActorRef<Receipts> receipts;
+  }
+  init(ActorRef<Stock> stock, ActorRef<Receipts> receipts): void using state.write {
+    self.handle_state(critical-write |s| -> { set s.stock <- stock; set s.receipts <- receipts; });
+  }
+  receive(ActorMail<Order> mail): void using state.read {
+    val stock = self.handle_state(critical-read |s| -> s.stock);
+    val receipts = self.handle_state(critical-read |s| -> s.receipts);
+    do match mail.value over
+      on Buy { item, amount } -> {
+        val taken = stock.send(Count.Take { item: item, amount: amount });
+        if taken.is_err() do stdio.println("LOST"); fi
+        val printed = receipts.send(Line.Priced { item: item, amount: amount, cents: 250 });
+        if printed.is_err() do stdio.println("LOST"); fi
+      }
+    end
+  }
+end
+
+pub susp fnc main(): int {
+  val visits = await spawn Visits();
+  val stock = await spawn Stock();
+  val receipts = await spawn Receipts();
+  val ann = await spawn Customer(stock, receipts);
+  val bob = await spawn Customer(stock, receipts);
+  stdio.println("open");
+  loop {
+    val next = readch stdio.in;
+    if next.is_err() do return 3; fi
+    val line = next.unwrap();
+    if line.is_none() do break; fi
+    val who = line.unwrap();
+    if who eq "close" do break; fi
+    visits.send(1);
+    if who eq "ann" do ann.send(Order.Buy { item: 7, amount: 2 }); fi
+    if who eq "bob" do bob.send(Order.Buy { item: 9, amount: 1 }); fi
+  }
+  return 0;
+}
