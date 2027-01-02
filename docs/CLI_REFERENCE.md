@@ -7,6 +7,7 @@
 | `build --source FILE` | Compile an `.atto` actor; print the image, its digest and the manifest of its state layout |
 | `changed --source FILE` | Print [which actor types differ](#which-actors-changed) from what the processes run, or with `--from FILE` from an older source |
 | `plan --from FILE --source FILE` | Print [in which order](#in-which-order) the changed types can switch |
+| `release --from FILE --source FILE` | [Take these steps](#release) in the running processes |
 | `inspect` | Show each cohort: epoch, traffic share, members, current and staged image |
 | `stage --cohort C --image FILE --sha256 HEX` | Load a new version next to the current one, without traffic |
 | `stage --cohort C --source FILE` | Build the version first, then load it |
@@ -103,7 +104,7 @@ because	Payment before Cart: the old Payment cannot read PaymentRequest.Refund, 
 
 The Cranelift compiler says who sends what. The LLVM compiler does not do that yet, but both read the same programs, so the order also holds for processes that LLVM built.
 
-Deploy one step after the other, each until it is promoted and `inspect` shows `draining 0` for it. To go back, take the steps in reverse.
+[`release`](#release) takes these steps. If you take them yourself, go on only when the type is promoted and `inspect` shows `draining 0` for it. To go back, take the steps in reverse.
 
 - **`step A,B`:** these types send each other changed messages in both directions, so they can only switch together. `atto-deploy` cannot do that yet. Split the change into two releases: first let all of them receive the new messages, then send them.
 - **`no_canary`:** belongs to the step above it. While some actors of that step run the old version and some the new one, they could send each other messages that one of them cannot read. Use `traffic --percent 100` rather than a canary, and expect refused messages until the old actors are gone.
@@ -112,6 +113,32 @@ Deploy one step after the other, each until it is promoted and `inspect` shows `
 - It looks at every send that the code of a type can reach, whether or not it ever runs. So an order can be stricter than needed.
 - It does not cover saved (`durable`) actors. It sees neither the messages that a host program sends them, nor what they send with `self.send`, nor what is still stored. For those, keep receiving the old messages until none is left.
 - The rules are in the specification, chapter 27 section 3.5.
+
+### Release
+
+`release` brings a new version of a whole program to running processes, one step of its [plan](#in-which-order) after the other:
+
+```sh
+atto-deploy release --service shop --from ../running/shop.atto --source shop.atto --compiler atto-cranelift
+```
+
+For each type it stages the version, gives it all actors, waits until none of them finishes old work, and then promotes it. With several processes, all of them end a step before the next one begins.
+
+- **It checks first.** Every process must run the code of `--from`, outside the actors too. Use the compiler that built the processes, in the same version. If anything does not fit, nothing changes (exit status 2).
+- **A step that does not end is taken back.** After `--step-timeout` seconds (120 if you do not say), the actors of that type return to the old version. Earlier steps stay. All messages can be read in that state.
+- **To go on, run the same command again.** It looks at what each process runs and continues there, also after the command was killed.
+- **To go back, swap `--from` and `--source`.**
+- **It has no canary.** All actors of a type get the version at once. For a careful start, deploy the first steps yourself with `canary`, and then use `release` for the rest.
+- `--drain-policy` and `--sign-with` mean the same as for `stage`. With `cancel`, `inspect` shows `messages_lost`.
+- It refuses types that can only switch together, and processes that do not tell what code they run.
+- A promoted version survives a restart only if the process has a store. Otherwise a warning says so.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Every process has the new version |
+| 1 | No safe order, or the first step was taken back: the old version runs everywhere |
+| 2 | Nothing was changed |
+| 4 | Stopped after some steps. The output says which |
 
 ### Tenants
 
