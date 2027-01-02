@@ -15,6 +15,7 @@
 | `compare --cohort C --samples N` | Run a staged version on copies of live messages and say how often it behaves differently |
 | `canary --cohort C --steps LIST --samples N --step-timeout SECS` | Let the process raise the traffic by itself, then promote the new version or roll it back |
 | `rollback --cohort C` | Same as `traffic --percent 0`; also stops a running canary |
+| `rollback --cohort C --lose-changes N` | Every actor gets exactly the state that it had before the upgrade, at the cost of at most N later changes each. If one would lose more, that process changes nothing. Needs a process that runs general actors and knows the request. Ends with status 2 while a canary runs: use a plain `rollback` first |
 | `promote --cohort C` | Make the new version current; needs 100 percent |
 | `abort --cohort C` | Drop the new version; needs 0 percent |
 | `receipt --cohort C --operation ID` | Show what an earlier operation did |

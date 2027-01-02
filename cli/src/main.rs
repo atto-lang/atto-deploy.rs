@@ -55,7 +55,10 @@ Usage:
             --source it builds and stages the version first. In several
             processes it decides once for all of them: see below
   rollback  the same as traffic --percent 0. Also stops a running canary, which
-            drops the new version
+            drops the new version. An actor keeps what it did since: its state is
+            converted back. With --lose-changes N it gets exactly the state from
+            before the upgrade instead, if no actor has changed its state more
+            than N times since. Otherwise nothing changes
   promote   make the new version the current one; needs 100 percent. Warns if
             the process would not run it again after a restart
   abort     drop the new version; needs 0 percent
@@ -322,7 +325,8 @@ mod unix {
                 "compare" => &["--cohort", "--key-argument", "--drain-policy", "--sign-with", "--samples", "--every", "--wait", "--source", "--compiler", "--out", "--upgrade-from"],
                 "traffic" => &["--cohort", "--epoch", "--percent"],
                 "canary" => &["--cohort", "--epoch", "--key-argument", "--drain-policy", "--sign-with", "--steps", "--samples", "--step-timeout", "--failures", "--wait", "--source", "--compiler", "--out", "--upgrade-from"],
-                "rollback" | "promote" | "abort" => &["--cohort", "--epoch"],
+                "rollback" => &["--cohort", "--epoch", "--lose-changes"],
+                "promote" | "abort" => &["--cohort", "--epoch"],
                 "receipt" => &["--cohort", "--operation"],
                 _ => return Err(format!("unknown command '{verb}'")),
             };
@@ -749,7 +753,10 @@ mod unix {
                 receives: positive(&options, "--samples")?,
                 every: if options.0.contains_key("--every") { positive(&options, "--every")? } else { 1 },
             }),
-            "rollback" => Some(Change::Traffic { bps: 0 }),
+            "rollback" => Some(match options.number("--lose-changes")? {
+                Some(lose) => Change::Restore { lose },
+                None => Change::Traffic { bps: 0 },
+            }),
             "promote" => Some(Change::Promote),
             "abort" => Some(Change::Abort),
             _ => None,
