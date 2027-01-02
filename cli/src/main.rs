@@ -81,9 +81,11 @@ Options:
                    default: oreslang-llvmc) and a clang that reads its output
                    ($CLANG, default: clang)
   --compiler NAME  build a program with general actors, for a process that was
-                   itself compiled by one of these two. Either one will do:
+                   itself compiled by the same one. Of the first two, either will do:
                      atto-llvm       ($ATTO_LLVM, default: atto-llvm)
                      atto-cranelift  ($ATTO_CRANELIFT, default: attoc-cranelift)
+                     atto-java       ($ATTO_JAVA, default: atto-java)
+                     atto-net        ($ATTO_NET, default: oresnet)
   --out DIR        keep the built files there (build: default is this directory;
                    otherwise they are removed after the process has loaded them)
   --upgrade-from MANIFEST   manifest of the version in use: refuse to build a
@@ -367,6 +369,11 @@ mod unix {
             self.0.get("--compiler").is_some_and(|name| name == "atto-java")
         }
 
+        /// Whether the image also runs on machines of another kind.
+        fn portable(&self) -> bool {
+            self.java() || self.0.get("--compiler").is_some_and(|name| name == "atto-net")
+        }
+
         fn need(&self, name: &str) -> Result<&str, Failure> {
             self.0.get(name).map(String::as_str).ok_or_else(|| Failure::NoAction(format!("{name} is required")))
         }
@@ -624,7 +631,8 @@ mod unix {
             None | Some("atto-llvm") => Ok((Kind::Llvm, tool("ATTO_LLVM", "atto-llvm"))),
             Some("atto-cranelift") => Ok((Kind::Cranelift, tool("ATTO_CRANELIFT", "attoc-cranelift"))),
             Some("atto-java") => Ok((Kind::Java, tool("ATTO_JAVA", "atto-java"))),
-            Some(other) => Err(Failure::NoAction(format!("--compiler is atto-llvm, atto-cranelift or atto-java, not '{other}'"))),
+            Some("atto-net") => Ok((Kind::Net, tool("ATTO_NET", "oresnet"))),
+            Some(other) => Err(Failure::NoAction(format!("--compiler is atto-llvm, atto-cranelift, atto-java or atto-net, not '{other}'"))),
         }
     }
 
@@ -1032,9 +1040,9 @@ mod unix {
         }
     }
 
-    /// The compiler builds for this machine only, unless it is Java.
+    /// The compiler builds for this machine only, unless it is Java or .NET.
     fn same_platform(options: &Options, clients: &Clients) -> Result<(), Failure> {
-        if options.java() {
+        if options.portable() {
             return Ok(());
         }
         let here = std::process::Command::new("uname").arg("-sm").output();

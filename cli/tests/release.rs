@@ -163,6 +163,7 @@ impl Shop {
         script("clang", r#"while [ "$1" != -o ]; do in="$1"; shift; done; cat "$in" >"$2""#);
         // Its image names the one actor that it is for.
         script("java", "case \"$1\" in print-actor-code-v1) cat \"$2\";; build-actor-image-v1) echo digest; { cat \"$2\"; echo \"only $3\"; } >\"$4\";; *) exit 9;; esac");
+        script("net", "case \"$1 $#\" in 'print-actor-code-v1 2') cat \"$2\";; 'build-actor-image-v1 3') echo digest; { cat \"$2\"; echo net; } >\"$3\";; *) exit 9;; esac");
         Self { dir, processes: BTreeMap::new() }
     }
 
@@ -207,7 +208,7 @@ impl Shop {
         for name in self.processes.keys() {
             command.arg("--socket").arg(path(name));
         }
-        let out = command.env("ATTO_LLVM", path("llvm")).env("ATTO_JAVA", path("java")).env("CLANG", path("clang")).output().unwrap();
+        let out = command.env("ATTO_LLVM", path("llvm")).env("ATTO_JAVA", path("java")).env("ATTO_NET", path("net")).env("CLANG", path("clang")).output().unwrap();
         (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
     }
 
@@ -332,6 +333,20 @@ fn each_step_of_a_java_program_has_its_own_image() {
     let (code, text) = shop.release("v2", "v1", &["--compiler", "atto-java"]);
     assert!(code == Some(2) && text.contains("broken"), "{text}");
     assert!(shop.ran("a").is_empty());
+}
+
+#[test]
+fn a_net_program_is_released_with_one_image() {
+    let mut shop = Shop::new("net");
+    let v1 = shop.two_versions();
+    shop.start("a", &v1);
+    fs::remove_file(shop.dir.join("clang")).unwrap();
+    let (code, text) = shop.release("v1", "v2", &["--compiler", "atto-net"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(text.matches("built ").count(), 1, "{text}");
+    assert_eq!(shop.ran("a"), [step("Payment"), step("Cart")].concat());
+    let image = shop.processes["a"].lock().unwrap().cohorts["Cart"].stable.clone().unwrap().1;
+    assert!(image.ends_with("net\n"), "{image}");
 }
 
 #[test]

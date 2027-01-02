@@ -40,7 +40,7 @@ atto-deploy canary --cohort pricing --source pricing.atto --steps 1,10,50,100 --
 
 ### Programs with general actors
 
-Programs compiled by `atto-llvm`, Cranelift or the direct compiler for Java have general actors: any number of actor types, each of which is a cohort with the type's name. Add `--compiler`:
+Programs compiled by `atto-llvm`, Cranelift, the direct compiler for Java or the .NET compiler have general actors: any number of actor types, each of which is a cohort with the type's name. Add `--compiler`:
 
 ```sh
 export ATTO_LLVM=/opt/atto/bin/atto-llvm CLANG=clang-22
@@ -50,9 +50,10 @@ atto-deploy stage --cohort Worker --source crew.atto --compiler atto-llvm
 - `--compiler atto-llvm` runs `$ATTO_LLVM` (default `atto-llvm`), and `--compiler atto-cranelift` runs `$ATTO_CRANELIFT` (default `attoc-cranelift`). `$CLANG` links the image in both cases.
 - Either of these two will do, also for a program that the other one compiled.
 - `--compiler atto-java` runs `$ATTO_JAVA` (default `atto-java`, in `scripts/` of atto-source.java). Its image has only the type named by `--cohort`, which `build` needs too, and it runs on machines of any kind.
+- `--compiler atto-net` runs `$ATTO_NET` (default `oresnet`, from a normal build of atto-source.net). It needs the .NET SDK. The image runs on machines of any kind, in processes with the same version of the Atto runtime as the compiler.
 - FILE is the whole program, not one actor. `stage` changes only the type named by `--cohort`.
 - There is no manifest, so `--upgrade-from` is refused. The process compares the state and the messages when the version is staged.
-- The process must be linked with `ATTO_ACTOR_UPGRADE=1`, which Java programs do not need, and started with `--actor-control-socket`. Without `--compiler` the image is for a contained actor, and such a process refuses it.
+- The process must be linked with `ATTO_ACTOR_UPGRADE=1`, which Java and .NET programs do not need, and started with `--actor-control-socket`. Without `--compiler` the image is for a contained actor, and such a process refuses it.
 
 The digest shows that the process loaded what was built here, not who allowed it. For that, [sign the image](#signed-images).
 
@@ -86,7 +87,7 @@ Each `changed` type is a cohort to `stage`.
   atto-deploy changed --from ../running/shop.atto --source shop.atto
   ```
 
-- It works for programs of the LLVM, Cranelift and Java compilers with general actors.
+- It works for programs of the LLVM, Cranelift, Java and .NET compilers with general actors. Compare two versions with the same compiler: each has digests of its own.
 - `plan` says in which order to deploy types that send each other new messages.
 
 ### In which order
@@ -104,7 +105,7 @@ step	Cart
 because	Payment before Cart: the old Payment cannot read PaymentRequest.Refund, which the new Cart sends
 ```
 
-The Cranelift and Java compilers say who sends what. The LLVM compiler does not do that yet, but reads the same programs as Cranelift, so that order also holds for processes that LLVM built.
+All four compilers say who sends what. For LLVM this needs a compiler from 2 January 2027 or later. The Java compiler counts a send for every type that takes such a message, so its order can be stricter than needed.
 
 [`release`](#release) takes these steps. If you take them yourself, go on only when the type is promoted and `inspect` shows `draining 0` for it. To go back, take the steps in reverse.
 
@@ -339,8 +340,8 @@ Java and .NET programs have the same control socket, and the commands above work
 | Ordinary actors | Yes | Yes, in programs compiled with `ActorProgramAotCli`, and groups that a host program in Java creates |
 | HTTP actors | Yes | Yes |
 | Saved actors | Yes, also in NativeAOT programs | Yes |
-| `--source` | No, build the image first | Yes, for ordinary actors, with `--compiler atto-java` |
-| `changed`, `plan`, `release` | No | Yes, for programs with ordinary actors |
+| `--source` | Yes, for ordinary and HTTP actors, with `--compiler atto-net` | Yes, for ordinary actors, with `--compiler atto-java` |
+| `changed`, `plan`, `release` | Yes, for programs with ordinary or HTTP actors | Yes, for programs with ordinary actors |
 | `--key-argument` | Yes, for ordinary actors | Yes, for ordinary actors of compiled programs |
 | `--drain-policy` | Yes, for ordinary actors | Yes, for ordinary actors of compiled programs |
 

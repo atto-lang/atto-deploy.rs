@@ -1,6 +1,6 @@
 //! Compile one `.atto` actor into an image that a running process can load.
 //!
-//! An Atto compiler does the code; clang links it, except for Java.
+//! An Atto compiler does the code; clang links it, except for Java and .NET.
 //! The digest is computed from the bytes that were just linked, so it is what a
 //! build record would say, not a claim about somebody else's file.
 
@@ -25,12 +25,25 @@ pub enum Kind {
     /// The direct compiler of atto-source.java. Each actor has an image of its own,
     /// which runs on any machine with the same version of Java programs.
     Java,
+    /// The compiler of atto-source.net. Its images run on any machine whose process has
+    /// the same version of the Atto runtime.
+    Net,
+}
+
+impl Kind {
+    fn extension(self) -> &'static str {
+        match self {
+            Kind::Java => "image",
+            Kind::Net => "dll",
+            Kind::Contained | Kind::Llvm | Kind::Cranelift => "so",
+        }
+    }
 }
 
 pub struct Toolchain {
     pub kind: Kind,
     pub compiler: OsString,
-    /// Links the image, unless the compiler is Java. Must be able to read the compiler's LLVM IR, if it writes that.
+    /// Links the image, unless the compiler is Java or .NET. Must be able to read the compiler's LLVM IR, if it writes that.
     pub clang: OsString,
 }
 
@@ -65,7 +78,7 @@ pub fn build(source: &Path, out: &Path, actor: Option<&str>, upgrade_from: Optio
     fs::create_dir(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     let result = build_in(&work, &source, actor, old.as_deref(), tools).and_then(|sha256| {
         let named = |extension: &str| out.join(format!("{stem}-{}.{extension}", &sha256[..12]));
-        let built = Built { image: named(if tools.kind == Kind::Java { "image" } else { "so" }), manifest: (tools.kind == Kind::Contained).then(|| named("manifest")), sha256: sha256.clone() };
+        let built = Built { image: named(tools.kind.extension()), manifest: (tools.kind == Kind::Contained).then(|| named("manifest")), sha256: sha256.clone() };
         let keep = |from: &str, to: &Path| fs::rename(work.join(from), to).map_err(|e| format!("{}: {e}", to.display()));
         if let Some(manifest) = &built.manifest {
             keep(MANIFEST, manifest)?;
@@ -90,9 +103,13 @@ fn build_in(work: &Path, source: &Path, actor: Option<&str>, upgrade_from: Optio
     match tools.kind {
         Kind::Contained => contained(work, source, upgrade_from, tools)?,
         Kind::Llvm | Kind::Cranelift => general(work, source, tools)?,
-        Kind::Java => {
+        Kind::Java | Kind::Net => {
             let mut compile = Command::new(&tools.compiler);
-            compile.arg("build-actor-image-v1").arg(source).arg(actor.unwrap_or_default()).arg(work.join(IMAGE));
+            compile.arg("build-actor-image-v1").arg(source);
+            if tools.kind == Kind::Java {
+                compile.arg(actor.unwrap_or_default());
+            }
+            compile.arg(work.join(IMAGE));
             // It prints the digest, which is computed here too.
             run(compile.stdout(Stdio::null()), "the compiler")?;
         }
@@ -136,7 +153,7 @@ pub fn describe(source: &Path, kind: Kind, compiler: &OsString) -> Result<String
     let verb = match kind {
         Kind::Contained => return Err("only programs with general actors have code digests".into()),
         Kind::Llvm => "--print-actor-code-v1",
-        Kind::Cranelift | Kind::Java => "print-actor-code-v1",
+        Kind::Cranelift | Kind::Java | Kind::Net => "print-actor-code-v1",
     };
     let output = Command::new(compiler).arg(verb).arg(source).output().map_err(|e| format!("cannot run {}: {e}", compiler.to_string_lossy()))?;
     if !output.status.success() {
