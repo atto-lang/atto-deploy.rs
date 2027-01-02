@@ -12,6 +12,7 @@
 | `stage --cohort C --image FILE --sha256 HEX` | Load a new version next to the current one, without traffic |
 | `stage --cohort C --source FILE` | Build the version first, then load it |
 | `traffic --cohort C --percent N` | Run the new version for N percent of the cohort's actors (0 to 100, up to two decimals) |
+| `compare --cohort C --samples N` | Run a staged version on copies of live messages and say how often it behaves differently |
 | `canary --cohort C --steps LIST --samples N --step-timeout SECS` | Let the process raise the traffic by itself, then promote the new version or roll it back |
 | `rollback --cohort C` | Same as `traffic --percent 0`; also stops a running canary |
 | `promote --cohort C` | Make the new version current; needs 100 percent |
@@ -239,6 +240,32 @@ How a process takes the file:
 | .NET | `TrustedKeys` of `SourceActorDeploy` |
 
 The options go next to `--actor-control-socket` or `--actor-control-service`. Only the owner of the file may be able to write it, or the process does not start. The format, and which attacks it stops, are in atto-common-source `contracts/v1/hot-deploy/README.md`.
+
+## Compare before any actor changes
+
+```sh
+atto-deploy compare --cohort Payment --source shop-v2.atto --compiler atto-cranelift --samples 1000 --every 10
+```
+
+`compare` runs the new version on real messages while every actor stays on the current one. When an actor has handled a message, a hidden copy of it gets the state from before that message and the same message, and runs the new version. What the two did is compared and counted, and the copy is thrown away. Its messages are not sent and its output is not printed. With `--image`, run `stage` first and then `compare` without `--source`.
+
+| Line | How many of the compared messages |
+|---|---|
+| `same` | ended with the same state and the same messages, or failed in both versions |
+| `state` | ended with another state. `field` names the field that differed first |
+| `messages` | sent other messages, or to other actors |
+| `failed` | failed in the new version only |
+| `repaired` | failed in the current version only |
+| `left_out` | were chosen but could not be compared, such as one that waited |
+
+- **Exit status:** 0 if all were the same. 1 if one was not (`DIFFERENT`), or if there were too few messages within `--wait` seconds, 120 by default (`TOO_FEW`). A difference can be what you want; you decide.
+- **The version stays staged.** Go on with `canary` or `traffic`, or drop it with `abort`. The comparison ends as soon as actors move to the new version.
+- **State in another form** is compared after the `upgrade` block of the new version. A difference is not carried over: the next message starts from the state of the real actor again.
+- **What is refused.** A `receive` that does more than change the state of its actor, send and print would do that twice. The compiler says so, and the `reason` line names the first such thing. State with arrays is not compared yet.
+- **What is not noticed.** Printed lines are not compared, and neither are `init`, `on_start` and `tear_down`.
+- **Cost.** A compared message takes the time of both versions, and the actor handles nothing else meanwhile. `--every 10` takes one message in ten. An actor whose mailbox is more than half full is left alone. A new version that never ends a message would stop its actor, as it would after the deploy.
+- **In several processes** each one compares `--samples` messages, and the last block adds them up.
+- **Which programs.** Those with general actors whose version was built by atto-source.cranelift. `inspect` shows `compare 1` for a process that can do it.
 
 ## Automatic canary
 
