@@ -539,6 +539,11 @@ exec sh -c "$3"
     let all = call(0, &["inspect"]);
     assert!(all.matches("process\t").count() == 2 && !all.contains("14.sock"), "{all}");
 
+    let short = call(0, &["inspect", "--summary"]);
+    assert!(short.starts_with("unknown\tc\tunknown\t2 of 2\ncandidate\tc\timage:b\t0.00%\t2 of 2\nfound 2"), "{short}");
+    assert!(call(2, &["inspect", "--summary", "--summary"]).contains("given twice"));
+    assert!(call(2, &[&traffic("10")[..], &["--summary"]].concat()).contains("does not take '--summary'"));
+
     // Too few processes: nothing is changed.
     assert!(call(2, &[&traffic("10")[..], &["--expect", "3"]].concat()).contains("2 processes of service 'shop' found, not 3"));
     assert!(!call(0, &["inspect", "--expect", "2"]).contains("candidate_bps\t1000"));
@@ -555,6 +560,8 @@ exec sh -c "$3"
     let gone = ["--host", "gone", "--host", "web1"];
     assert!(call(2, &[&traffic("20")[..], &gone].concat()).contains("gone: the processes could not be listed"));
     let seen = call(2, &[&["inspect"][..], &gone].concat());
+    let some = call(2, &[&["inspect", "--summary"][..], &gone].concat());
+    assert!(some.contains("3 of 3") && some.contains("incomplete: gone"), "{some}");
     assert!(seen.matches("process\t").count() == 3 && seen.contains("incomplete: gone"), "{seen}");
     let back = call(4, &[&["rollback", "--cohort", "c"][..], &gone].concat());
     assert!(back.contains("3 of 3 processes") && back.contains("not rolled back: gone"), "{back}");

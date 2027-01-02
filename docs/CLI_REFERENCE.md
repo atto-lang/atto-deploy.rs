@@ -9,6 +9,7 @@
 | `plan --from FILE --source FILE` | Print [in which order](#in-which-order) the changed types can switch |
 | `release --from FILE --source FILE` | [Take these steps](#release) in the running processes |
 | `inspect` | Show each cohort: epoch, traffic share, members, current and staged image |
+| `inspect --summary` | Show only [which process runs which version](#which-process-runs-which-version) |
 | `stage --cohort C --image FILE --sha256 HEX` | Load a new version next to the current one, without traffic |
 | `stage --cohort C --source FILE` | Build the version first, then load it |
 | `traffic --cohort C --percent N` | Run the new version for N percent of the cohort's actors (0 to 100, up to two decimals) |
@@ -57,6 +58,23 @@ atto-deploy stage --cohort Worker --source crew.atto --compiler atto-llvm
 - The process must be linked with `ATTO_ACTOR_UPGRADE=1`, which Java and .NET programs do not need, and started with `--actor-control-socket`. Without `--compiler` the image is for a contained actor, and such a process refuses it.
 
 The digest shows that the process loaded what was built here, not who allowed it. For that, [sign the image](#signed-images).
+
+### Which process runs which version
+
+```console
+$ atto-deploy inspect --service shop --summary
+same	main	8c1f03d97ab2	3 of 3
+differs	Cart	3f2a91c07be4	2 of 3	/tmp/atto-deploy-501/shop/11.sock /tmp/atto-deploy-501/shop/12.sock
+differs	Cart	91aa03bd2c55	1 of 3	/tmp/atto-deploy-501/shop/13.sock
+same	Stock	77ab40e1c9d3	3 of 3
+candidate	Cart	91aa03bd2c55	10.00%	1 of 3	/tmp/atto-deploy-501/shop/12.sock
+```
+
+- **One line per version**, with the first 12 digits of its code's digest. The processes are listed unless all have it. `main` is the code outside the actors.
+- **Code, not files.** A version that was built in and the same one uploaded later count as the same. If a process does not know the code, the image's digest is shown, as `image:3f2a91c07be4`.
+- **`unknown`** is a built-in version of an older compiler, or a process that is being changed right now. Such processes are never called the same. `missing` means that a process does not have the type.
+- **`candidate`** is a staged version, with its share of the traffic.
+- It shows differences, it does not judge them: the exit status is 0, or 2 if a process did not answer. That one is not counted.
 
 ### Which actors changed
 

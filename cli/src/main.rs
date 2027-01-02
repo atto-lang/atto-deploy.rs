@@ -11,7 +11,7 @@ Usage:
   atto-deploy changed  --from FILE --source FILE
   atto-deploy plan     --from FILE --source FILE
   atto-deploy release  --socket PATH --from FILE --source FILE [--steps LIST --samples N]
-  atto-deploy inspect  --socket PATH
+  atto-deploy inspect  --socket PATH [--summary]
   atto-deploy stage    --socket PATH --cohort NAME --source FILE
   atto-deploy stage    --socket PATH --cohort NAME --image FILE --sha256 HEX
   atto-deploy compare  --socket PATH --cohort NAME --samples N [--every K]
@@ -96,6 +96,8 @@ Options:
                    with --compiler: the process checks that in `stage`
   --sha256 HEX     expected digest of FILE. Take it from your build record, not
                    from FILE itself
+  --summary        for `inspect`: only which version of each actor type runs in
+                   which process, one line per version
   --sign-with FILE   sign the image for this cohort with this private key. For
                    `stage`, and for `canary` with --source. `inspect` shows
                    `trusted_keys` for a cohort that needs it
@@ -191,6 +193,7 @@ mod unix {
     use atto_deploy_core::plan::{self, Messages, Plan};
     use atto_deploy_core::service;
     use atto_deploy_core::sign::{is_signature, Key as SigningKey};
+    use atto_deploy_core::versions::versions;
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsString;
     use std::os::unix::fs::DirBuilderExt;
@@ -320,7 +323,7 @@ mod unix {
                 "build" => &["--source", "--compiler", "--cohort", "--out", "--upgrade-from"],
                 "changed" | "plan" => &["--from", "--source", "--compiler"],
                 "release" => &["--from", "--source", "--compiler", "--drain-policy", "--sign-with", "--steps", "--samples", "--step-timeout"],
-                "inspect" => &[],
+                "inspect" => &["--summary"],
                 "stage" => &["--cohort", "--epoch", "--key-argument", "--drain-policy", "--sign-with", "--signature", "--image", "--sha256", "--source", "--compiler", "--out", "--upgrade-from"],
                 "compare" => &["--cohort", "--key-argument", "--drain-policy", "--sign-with", "--samples", "--every", "--wait", "--source", "--compiler", "--out", "--upgrade-from"],
                 "traffic" => &["--cohort", "--epoch", "--percent"],
@@ -337,6 +340,12 @@ mod unix {
                 let general = !["build", "plan", "keygen", "sign"].contains(&verb) && ["--socket", "--service", "--host", "--expect", "--timeout"].contains(&name.as_str());
                 if !general && !extra.contains(&name.as_str()) {
                     return Err(format!("'{verb}' does not take '{name}'"));
+                }
+                if name == "--summary" {
+                    if found.insert(name.clone(), String::new()).is_some() {
+                        return Err(format!("{name} is given twice"));
+                    }
+                    continue;
                 }
                 let value = args.next().ok_or_else(|| format!("{name} needs a value"))?;
                 let list = match name.as_str() {
@@ -863,6 +872,9 @@ mod unix {
             return comparison::compare(options, &clients, change);
         }
         let by_name = options.0.contains_key("--service");
+        if options.0.contains_key("--summary") {
+            return summarize(&clients);
+        }
         if by_name && verb == "inspect" {
             return inspect_all(&clients);
         }
@@ -1175,6 +1187,21 @@ mod unix {
     }
 
     type Clients<'a> = [(&'a str, Client)];
+
+    /// Processes that do not answer are left out of the counts and named on stderr.
+    fn summarize(clients: &Clients) -> Result<Reply, Failure> {
+        let mut found = Vec::new();
+        for ((socket, _), answer) in clients.iter().zip(at_once(clients, |client| accept(client.inspect()?))) {
+            match answer {
+                Ok(reply) => found.push((*socket, reply)),
+                Err(Failure::Refused(reply)) => eprintln!("{socket}: {}", reply.status),
+                Err(Failure::NoAction(m) | Failure::Unknown(m)) => eprintln!("{socket}: {m}"),
+                Err(Failure::Several(_)) => unreachable!("one process was asked"),
+            }
+        }
+        print!("{}", versions(&found.iter().map(|(socket, reply)| (*socket, reply)).collect::<Vec<_>>()));
+        Err(Failure::Several(if found.len() < clients.len() { 2 } else { 0 }))
+    }
 
     fn inspect_all(clients: &Clients) -> Result<Reply, Failure> {
         let mut missing = false;
