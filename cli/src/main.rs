@@ -14,6 +14,7 @@ Usage:
   atto-deploy inspect  --socket PATH
   atto-deploy stage    --socket PATH --cohort NAME --source FILE
   atto-deploy stage    --socket PATH --cohort NAME --image FILE --sha256 HEX
+  atto-deploy compare  --socket PATH --cohort NAME --samples N [--every K]
   atto-deploy traffic  --socket PATH --cohort NAME --percent N
   atto-deploy canary   --socket PATH --cohort NAME --steps LIST --samples N --step-timeout SECS
   atto-deploy rollback --socket PATH --cohort NAME
@@ -41,6 +42,12 @@ Usage:
             go back. With --steps and --samples each type starts with a canary,
             where one failure takes its new version back and ends the release
   stage     load a new version next to the current one; it gets no traffic yet
+  compare   run the staged version on copies of N messages that the actors handle
+            anyway, and say how often it ended with another state, sent other
+            messages or failed. No actor changes, and nothing that the copies do
+            is seen anywhere. With --source it builds and stages the version
+            first. The version stays staged. Exit status 1 if there was a
+            difference, or there were too few messages within --wait (default: 120)
   traffic   run the new version for N percent of the cohort's actors (0-100, up
             to two decimals)
   canary    let the process raise the traffic by itself, promote the new version
@@ -107,7 +114,9 @@ Options:
                    (default: the epoch read just before the change)
   --steps LIST     percentages, rising and ending in 100, such as 1,10,50,100
   --samples N      good messages the new version must handle in each step, in
+                   each process. For `compare`: how many messages to compare, in
                    each process
+  --every K        for `compare`: take only one message in K (default: 1)
   --step-timeout SECS   roll back if a step takes longer
   --failures N     failures allowed over the whole canary, in all processes
                    together (default: 0)
@@ -166,6 +175,7 @@ fn main() -> ExitCode {
 
 #[cfg(unix)]
 mod unix {
+    mod comparison;
     mod release;
 
     use super::USAGE;
@@ -185,7 +195,7 @@ mod unix {
     use std::time::Duration;
 
     const RESENDS: u32 = 3;
-    const VERBS: [&str; 14] = ["keygen", "sign", "build", "changed", "plan", "release", "inspect", "stage", "traffic", "canary", "rollback", "promote", "abort", "receipt"];
+    const VERBS: [&str; 15] = ["keygen", "sign", "build", "changed", "plan", "release", "inspect", "stage", "compare", "traffic", "canary", "rollback", "promote", "abort", "receipt"];
 
     enum Failure {
         /// Bad arguments or an unreachable process: nothing changed.
@@ -307,6 +317,7 @@ mod unix {
                 "release" => &["--from", "--source", "--compiler", "--drain-policy", "--sign-with", "--steps", "--samples", "--step-timeout"],
                 "inspect" => &[],
                 "stage" => &["--cohort", "--epoch", "--key-argument", "--drain-policy", "--sign-with", "--signature", "--image", "--sha256", "--source", "--compiler", "--out", "--upgrade-from"],
+                "compare" => &["--cohort", "--key-argument", "--drain-policy", "--sign-with", "--samples", "--every", "--wait", "--source", "--compiler", "--out", "--upgrade-from"],
                 "traffic" => &["--cohort", "--epoch", "--percent"],
                 "canary" => &["--cohort", "--epoch", "--key-argument", "--drain-policy", "--sign-with", "--steps", "--samples", "--step-timeout", "--failures", "--wait", "--source", "--compiler", "--out", "--upgrade-from"],
                 "rollback" | "promote" | "abort" => &["--cohort", "--epoch"],
@@ -679,7 +690,7 @@ mod unix {
         let key = Key::read(&options)?;
         let drain = drain_policy(&options)?;
         let signer = signing_key(&options, "--sign-with")?;
-        if verb == "canary" && !from_source {
+        if ["canary", "compare"].contains(&verb.as_str()) && !from_source {
             if let Some(name) = ["--key-argument", "--drain-policy", "--sign-with"].iter().find(|name| options.0.contains_key(**name)) {
                 return Err(Failure::NoAction(format!("the version is already staged; give {name} to `stage`")));
             }
@@ -716,6 +727,10 @@ mod unix {
                     held: false, // set below, when the processes are known
                 })
             }
+            "compare" => Some(Change::Compare {
+                receives: positive(&options, "--samples")?,
+                every: if options.0.contains_key("--every") { positive(&options, "--every")? } else { 1 },
+            }),
             "rollback" => Some(Change::Traffic { bps: 0 }),
             "promote" => Some(Change::Promote),
             "abort" => Some(Change::Abort),
@@ -767,7 +782,7 @@ mod unix {
             sockets.push(std::env::var("ATTO_DEPLOY_SOCKET").map_err(|_| Failure::NoAction("--socket is required".into()))?);
         }
         let fleet = sockets.len() > 1;
-        if fleet && options.0.contains_key("--wait") {
+        if fleet && verb == "canary" && options.0.contains_key("--wait") {
             return Err(Failure::NoAction("--wait takes one --socket: a canary in several processes needs this command".into()));
         }
         let clients: Vec<_> = sockets.iter().map(|s| (s.as_str(), Client::to(s, timeout))).collect();
@@ -805,7 +820,7 @@ mod unix {
             let key_argument = position()?;
             let signature = signature(options, signing_key(options, "--sign-with")?.as_ref(), &built.sha256)?;
             let stage = Change::Stage { signature, sha256: built.sha256, image: built.image, key_argument, drain: drain_policy(options)? };
-            if verb == "canary" {
+            if ["canary", "compare"].contains(&verb) {
                 if fleet {
                     match several(&clients, options.need("--cohort")?, &stage) {
                         Err(Failure::Several(0)) => {}
@@ -814,10 +829,13 @@ mod unix {
                 } else {
                     one(&clients[0].1, "stage", options, Some(&stage))?;
                 }
-                eprintln!("staged; if the canary does not start, `abort` drops the new version");
+                eprintln!("staged; if the {verb} does not start, `abort` drops the new version");
             } else {
                 change = Some(stage);
             }
+        }
+        if let ("compare", Some(change)) = (verb, &change) {
+            return comparison::compare(options, &clients, change);
         }
         let by_name = options.0.contains_key("--service");
         if by_name && verb == "inspect" {

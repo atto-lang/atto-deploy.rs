@@ -26,6 +26,8 @@ pub struct View {
     pub knows_drain: bool,
     /// How many keys the process trusts for this cohort. 0: it checks no signatures.
     pub trusted_keys: u64,
+    /// The process can run a staged version on copies of its messages.
+    pub compares: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,11 +58,25 @@ impl View {
             },
             knows_drain: inventory.get("drain_policy") == Some("1"),
             trusted_keys: get("trusted_keys").map_or(Ok(0), str::parse).map_err(|_| "the process did not say how many keys it trusts")?,
+            compares: inventory.get("compare") == Some("1"),
         })
+    }
+
+    fn cannot_compare(&self) -> Option<&'static str> {
+        match self {
+            Self { compares: false, .. } => Some("this process cannot compare versions; build it with a newer runtime"),
+            Self { canary: true, .. } => Some("an automatic canary is running"),
+            Self { candidate: Some(Some(_)), bps: Some(0), .. } => None,
+            Self { candidate: Some(Some(_)), .. } => Some("actors run the new version already"),
+            _ => Some("there is no staged version to compare with"),
+        }
     }
 
     /// Why this process cannot take the change at all.
     pub fn refuses(&self, change: &Change) -> Option<String> {
+        if matches!(change, Change::Compare { .. }) {
+            return self.cannot_compare().map(str::to_string);
+        }
         let Change::Stage { key_argument, drain, signature, .. } = change else { return None };
         if self.trusted_keys > 0 && signature.is_none() {
             return Some("this process takes only signed images; give --sign-with or --signature".into());
@@ -171,6 +187,7 @@ pub fn plan(change: &Change, views: &[View]) -> Result<Vec<Step>, String> {
     }
     let step = |already: bool| if already { Step::Already } else { Step::Run };
     match change {
+        Change::Compare { .. } => Ok(vec![Step::Run; views.len()]),
         Change::Stage { sha256, .. } => {
             if candidate.is_some_and(|c| c != sha256) {
                 return Err("another new version is already staged".into());
@@ -283,12 +300,12 @@ mod tests {
 
     fn view(stable: &str, candidate: &str, bps: u32) -> View {
         let candidate = (!candidate.is_empty()).then(|| candidate.to_string());
-        View { epoch: 1, bps: Some(bps), stable: Some(stable.into()), candidate: Some(candidate), canary: false, key_argument: 0, knows_keys: true, drain: DrainPolicy::Process, knows_drain: true, trusted_keys: 0 }
+        View { epoch: 1, bps: Some(bps), stable: Some(stable.into()), candidate: Some(candidate), canary: false, key_argument: 0, knows_keys: true, drain: DrainPolicy::Process, knows_drain: true, trusted_keys: 0, compares: true }
     }
     fn stage(sha: &str) -> Change {
         Change::Stage { sha256: sha.into(), image: "/i".into(), key_argument: 0, drain: DrainPolicy::Process, signature: None }
     }
-    const LOST: View = View { epoch: 1, bps: None, stable: None, candidate: None, canary: false, key_argument: 0, knows_keys: true, drain: DrainPolicy::Process, knows_drain: true, trusted_keys: 0 };
+    const LOST: View = View { epoch: 1, bps: None, stable: None, candidate: None, canary: false, key_argument: 0, knows_keys: true, drain: DrainPolicy::Process, knows_drain: true, trusted_keys: 0, compares: true };
 
     #[test]
     fn all_processes_choose_by_the_same_key() {
@@ -397,7 +414,7 @@ mod tests {
 
     #[test]
     fn reads_an_inventory() {
-        let text = |body: &str| Reply::parse(&format!("atto-deploy-control/1\t0\tOK\nrollout_key\t1\ndrain_policy\t1\ncohort\tc\nepoch\t4\n{body}end\n")).unwrap();
+        let text = |body: &str| Reply::parse(&format!("atto-deploy-control/1\t0\tOK\nrollout_key\t1\ndrain_policy\t1\ncompare\t1\ncohort\tc\nepoch\t4\n{body}end\n")).unwrap();
         let got = View::read(&text("candidate_bps\t0\nstable\thost\ncandidate\tnone\n"), "c").unwrap();
         assert_eq!(got, View { epoch: 4, ..view("host", "", 0) });
         let got = View::read(&text("candidate_bps\tunknown\nstable\tunknown\ncandidate\tunknown\n"), "c").unwrap();
