@@ -98,6 +98,10 @@ Options:
                    from FILE itself
   --summary        for `inspect`: only which version of each actor type runs in
                    which process, one line per version
+  --runtime HEX    for `changed`: the digest of the runtime that a new release would
+                   have. The processes are compared with it. For LLVM and
+                   Cranelift programs scripts/runtime-code.sh of atto-source.llvm
+                   prints it
   --sign-with FILE   sign the image for this cohort with this private key. For
                    `stage`, and for `canary` with --source. `inspect` shows
                    `trusted_keys` for a cohort that needs it
@@ -321,7 +325,8 @@ mod unix {
                 "keygen" => &["--out", "--name"],
                 "sign" => &["--key", "--cohort", "--sha256"],
                 "build" => &["--source", "--compiler", "--cohort", "--out", "--upgrade-from"],
-                "changed" | "plan" => &["--from", "--source", "--compiler"],
+                "changed" => &["--from", "--source", "--compiler", "--runtime"],
+                "plan" => &["--from", "--source", "--compiler"],
                 "release" => &["--from", "--source", "--compiler", "--drain-policy", "--sign-with", "--steps", "--samples", "--step-timeout"],
                 "inspect" => &["--summary"],
                 "stage" => &["--cohort", "--epoch", "--key-argument", "--drain-policy", "--sign-with", "--signature", "--image", "--sha256", "--source", "--compiler", "--out", "--upgrade-from"],
@@ -547,13 +552,29 @@ mod unix {
     /// The digests of `--source`, compared with another source or with what runs.
     fn changed(options: &Options, clients: Option<&Clients>) -> Result<Reply, Failure> {
         let (kind, compiler) = compiler(options)?;
+        let runtime = options.0.get("--runtime").map(|given| given.to_ascii_lowercase());
+        if runtime.as_ref().is_some_and(|given| given.len() != 64 || !given.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err(Failure::NoAction("--runtime needs 64 hexadecimal digits".into()));
+        }
+        if runtime.is_some() && clients.is_none() {
+            return Err(Failure::NoAction("--runtime is compared with processes, and --from names a source".into()));
+        }
+        let mut old_runtime = false;
         let read = |file: &str| code(Path::new(file), kind, &compiler).map_err(Failure::NoAction);
         let old = match clients {
             None => vec![read(options.need("--from")?)?],
             Some(clients) => {
                 let mut running = Vec::new();
                 for ((socket, _), reply) in clients.iter().zip(at_once(clients, |client| accept(client.inspect()?))) {
-                    let found = Code::running(&reply.inspect_err(|_| eprintln!("{socket}: cannot read what it runs"))?);
+                    let reply = reply.inspect_err(|_| eprintln!("{socket}: cannot read what it runs"))?;
+                    if let Some(wanted) = &runtime {
+                        let has = reply.get("runtime_code");
+                        if has.is_none() {
+                            eprintln!("warning: {socket} does not tell which runtime it has; that counts as changed");
+                        }
+                        old_runtime |= has != Some(wanted);
+                    }
+                    let found = Code::running(&reply);
                     let unknown = found.unknown();
                     if !unknown.is_empty() {
                         eprintln!("warning: {socket} does not tell what code it runs for {}; that counts as changed", unknown.join(", "));
@@ -572,6 +593,9 @@ mod unix {
         };
         let mut fields: Vec<_> = found.actors.iter().map(|(name, state)| (word(*state).to_string(), name.clone())).collect();
         fields.push(("main".into(), word(found.main).into()));
+        if runtime.is_some() {
+            fields.push(("runtime".into(), word(if old_runtime { State::Changed } else { State::Unchanged }).into()));
+        }
         let known = old.iter().all(|o| o.main.is_some() && o.unknown().is_empty());
         // One compiler read both sources, if there are two.
         if clients.is_some() && known && found.everything() {

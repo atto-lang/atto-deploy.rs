@@ -70,7 +70,7 @@ same	Stock	77ab40e1c9d3	3 of 3
 candidate	Cart	91aa03bd2c55	10.00%	1 of 3	/tmp/atto-deploy-501/shop/12.sock
 ```
 
-- **One line per version**, with the first 12 digits of its code's digest. The processes are listed unless all have it. `main` is the code outside the actors.
+- **One line per version**, with the first 12 digits of its code's digest. The processes are listed unless all have it. `main` is the code outside the actors, and `runtime` is the runtime that the program was built with. That line is missing if no process tells it.
 - **Code, not files.** A version that was built in and the same one uploaded later count as the same. If a process does not know the code, the image's digest is shown, as `image:3f2a91c07be4`.
 - **`unknown`** is a built-in version of an older compiler, or a process that is being changed right now. Such processes are never called the same. `missing` means that a process does not have the type.
 - **`candidate`** is a staged version, with its share of the traffic.
@@ -97,7 +97,8 @@ Each `changed` type is a cohort to `stage`.
 - The compiler gives the code of each type a SHA-256 and writes it into programs and images. It covers everything that the code can reach: its own functions, shared ones, constants, state and messages. So a change in a shared function names every type that uses it. Comments, unused functions and names of functions do not count.
 - `main` is the code outside the actors. A running process keeps the old one, so if it changed you also need an ordinary release. `added` types need one too, if `main` is to start them.
 - **When in doubt it says `changed`.** If the types stand in another order, those that start actors count as changed. More code in `main` changes only `main`.
-- Use the compiler that compiled the processes, in the same version. Another one may generate other code, and then types count as changed. If all code differs, a warning says that this may be why. The reverse also exists: a change that is only in the optimizer, the runtime or the linker is not seen.
+- Use the compiler that compiled the processes, in the same version. Another one may generate other code, and then types count as changed. If all code differs, a warning says that this may be why. The reverse also exists: a change that is only in the runtime or in the C compiler is not seen, unless you ask with `--runtime`.
+- **`--runtime HEX`** also compares the runtime that the processes were built with, and prints `runtime changed` or `runtime unchanged`. An image cannot bring a new runtime, so if it changed, you need an ordinary release. For programs of the LLVM and Cranelift compilers, `scripts/runtime-code.sh` in a checkout of atto-source.llvm prints the digest. It covers the runtime's sources, the C compilers and the build flags, but not the linker. Programs of other compilers, and older ones, do not tell: they count as changed, with a warning.
 - With several processes, what differs in one of them is `changed`. Only the version in use counts, not a candidate.
 - A process that was built by an older compiler does not tell what code it runs. Its types all count as `changed`, and a warning says so. Compare two sources then: `--from` takes the one that was released.
 
