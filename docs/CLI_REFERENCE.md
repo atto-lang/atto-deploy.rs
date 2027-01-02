@@ -105,7 +105,7 @@ step	Cart
 because	Payment before Cart: the old Payment cannot read PaymentRequest.Refund, which the new Cart sends
 ```
 
-The Cranelift, Java and .NET compilers say who sends what. The LLVM compiler does not do that yet, but reads the same programs as Cranelift, so that order also holds for processes that LLVM built.
+All four compilers say who sends what. For LLVM this needs a compiler from 2 January 2027 or later. The Java compiler counts a send for every type that takes such a message, so its order can be stricter than needed.
 
 [`release`](#release) takes these steps. If you take them yourself, go on only when the type is promoted and `inspect` shows `draining 0` for it. To go back, take the steps in reverse.
 
