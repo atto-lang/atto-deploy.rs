@@ -141,6 +141,9 @@ pub enum Change {
     ContinueCanary,
     /// Stop the running canary and drop its version.
     CancelCanary,
+    /// Run the staged version on copies of `receives` messages, one in `every`, and
+    /// count how often it behaves differently. No actor changes.
+    Compare { receives: u64, every: u64 },
 }
 
 impl Change {
@@ -171,6 +174,7 @@ impl Change {
                 ("canary-start", format!("\t{}\t{samples},{step_ms},{failures}{}", steps.join(","), if *held { ",held" } else { "" }))
             }
             Self::ContinueCanary => ("canary-continue", String::new()),
+            Self::Compare { receives, every } => ("compare", format!("\t{receives}\t{every}")),
             // It always applies, so it carries no epoch.
             Self::CancelCanary => return Ok(format!("canary-cancel\t{cohort}\t{}\t{}", id.namespace, id.sequence)),
         };
@@ -365,6 +369,7 @@ mod tests {
         assert_eq!(start(false).line("c", ID, 7, None).unwrap(), "canary-start\tc\t9\t4\t7\t100,10000\t20,60000,0");
         assert_eq!(start(true).line("c", ID, 7, None).unwrap(), "canary-start\tc\t9\t4\t7\t100,10000\t20,60000,0,held");
         assert_eq!(Change::ContinueCanary.line("c", ID, 7, None).unwrap(), "canary-continue\tc\t9\t4\t7");
+        assert_eq!(Change::Compare { receives: 50, every: 10 }.line("c", ID, 7, None).unwrap(), "compare\tc\t9\t4\t7\t50\t10");
         assert_eq!(Change::CancelCanary.line("c", ID, 7, None).unwrap(), "canary-cancel\tc\t9\t4");
     }
 
